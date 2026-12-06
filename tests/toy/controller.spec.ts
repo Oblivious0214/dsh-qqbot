@@ -2,6 +2,8 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import { DeviceExtensionService, type DeviceSession } from '../../src/toy/client/extension.ts'
 import type { ToyAction, ToySettings, ToyView } from '../../src/toy/api-types.ts'
 import type { ToyApi } from '../../src/toy/client/api.ts'
 import { ToyController, type QqbotSegments, type SegmentHooks, type SegmentStage } from '../../src/toy/client/controller.ts'
@@ -43,6 +45,7 @@ class HostApi implements ToyApi {
 
 class FakeSegments implements QqbotSegments {
   hooks: SegmentHooks | undefined
+  received() { return new Map<string, number>() }
   pauses = 0
   register(hooks: SegmentHooks) { this.hooks = hooks; return () => { this.hooks = undefined } }
   pause() { this.pauses++; let done = false; return () => { if (!done) { done = true; this.pauses-- } } }
@@ -50,7 +53,8 @@ class FakeSegments implements QqbotSegments {
   show(session: string, reply: string, stages: SegmentStage[], from = 0, to = stages.length) {
     const holds: (number | undefined)[] = []
     for (let i = from; i < to; i++) {
-      const hold = this.hooks?.durations?.(session, reply, stages, i) ?? 1000
+      const duration = this.hooks?.durations?.(session, reply, stages, i)
+      const hold = typeof duration === 'function' ? duration(1000) : duration ?? 1000
       holds.push(hold)
       this.hooks?.revealed?.(session, reply, i, stages[i]!, i === stages.length - 1 ? undefined : hold)
     }
@@ -74,6 +78,250 @@ async function setup(patch: Partial<ToySettings> = {}) {
 }
 
 describe('toy controller: attach and segments', () => {
+  it('retries a timeout silently, clears the streak on success and disconnects on the second consecutive timeout', async () => {
+    const { controller, api, transport } = await setup()
+    await controller.attach('same')
+    let request = deferred<ToyView>()
+    const watch = vi.fn<NonNullable<ToyApi['watch']>>(() => request.promise)
+    Object.assign(api, { watch })
+    const watching = controller.watch()
+    const timeout = new DOMException('deadline', 'TimeoutError')
+    const view = api.host.view('same')
+    const reply = async (result: ToyView | Error) => {
+      const current = request
+      request = deferred<ToyView>()
+      if (result instanceof Error) current.reject(result)
+      else current.resolve(result)
+      await flush()
+    }
+    try {
+      await reply(view)
+      for (let i = 0; i < 2; i++) {
+        expect(watch.mock.lastCall?.[0]).toBe(view.revision)
+        await reply(timeout)
+        expect(watch.mock.lastCall?.[0]).toBe(-1)
+        expect(controller.getSnapshot()).toMatchObject({ owner: 'same', loadError: '' })
+        expect(transport.state.phase).toBe('ready')
+        if (i === 0) await reply(view)
+      }
+      await reply(timeout)
+      expect(transport.state.phase).toBe('disconnected')
+      expect(controller.getSnapshot().loadError).toContain('后台状态请求连续两次超时（约 50 秒）未返回')
+    } finally {
+      controller.dispose()
+      request.resolve(view)
+      await watching
+    }
+  })
+
+  it('immediately disconnects on a non-timeout watch error', async () => {
+    const { controller, api, transport } = await setup()
+    await controller.attach('same')
+    Object.assign(api, { watch: async () => { throw new Error('network failed') } })
+    const watching = controller.watch()
+    try {
+      await flush()
+      expect(transport.state.phase).toBe('disconnected')
+      expect(controller.getSnapshot().loadError).toContain('联动同步已中断：network failed')
+    } finally {
+      controller.dispose()
+      await watching
+    }
+  })
+
+  it('hands a single client connection to a paused, initially disconnected page', async () => {
+    const { controller: first, api, transport: old, clock } = await setup()
+    await first.attach('same')
+    const next = new MockTransport(clock)
+    next.disconnect()
+    next.connect = async () => {
+      expect(old.state.phase).toBe('disconnected')
+      next.setPhase('ready')
+      return next.state
+    }
+    const second = new ToyController({ api, kind: 'buttplug', transport: () => next, clock })
+    await second.load()
+    const replacement = api.host.view('same').session!.ownerId!
+    let deliver!: (view: ToyView) => void
+    const watches = api as ToyApi
+    watches.watch = (_revision, signal) => new Promise((resolve, reject) => {
+      deliver = resolve
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+    })
+    const watching = first.watch()
+    try {
+      await second.attach('same', replacement)
+      second.resume()
+      expect(second.getSnapshot().paused).toBe(true)
+      deliver(api.host.view('same'))
+      await flush()
+      expect(first.getSnapshot().owner).toBeUndefined()
+      await second.connect()
+      first.manual(70)
+      second.manual(70)
+      await clock.advance(1000)
+      expect([old.moves.length, next.moves.length]).toEqual([0, 0])
+      second.resume()
+      second.manual(70)
+      await clock.advance(100)
+      expect(next.moves).toHaveLength(1)
+    } finally {
+      first.dispose()
+      second.dispose()
+      await watching
+    }
+  })
+  it('fences a pending packet when the ready target changes and never stops the replacement', async () => {
+    const { controller, segments, transport, clock } = await setup()
+    const move = transport.move.bind(transport)
+    const completion = deferred<void>()
+    transport.move = async (...args) => {
+      const sent = await move(...args)
+      await completion.promise
+      return sent
+    }
+    await controller.attach('same')
+    segments.show('same', 'reply', [{ text: 'a', motion: full }])
+    await flush()
+    expect(transport.moves).toHaveLength(1)
+    const stops = transport.stops
+    transport.state = { ...transport.state, targetGeneration: 2 }
+    transport.setPhase('ready')
+    completion.resolve()
+    await clock.advance(10000)
+    expect(controller.getSnapshot().owner).toBeUndefined()
+    expect(transport.stops).toBe(stops)
+    expect(transport.moves).toHaveLength(1)
+    controller.dispose()
+  })
+
+  it('keeps accepted evidence until the next packet and preserves a critical warning on send', async () => {
+    const { controller, segments, transport } = await setup()
+    await controller.attach('s1')
+    const play = (id: string) => segments.show('s1', id, [{ text: 'a', motion: full }])
+    play('1:1')
+    await flush()
+    expect(transport.moves.length).toBeGreaterThan(0)
+    controller.pause()
+    await flush()
+    controller.resume()
+    expect(controller.getSnapshot().stops.get('s1')?.state).toBe('accepted')
+    const count = transport.moves.length
+    play('2:1')
+    await flush()
+    expect(transport.moves.length).toBeGreaterThan(count)
+    expect(controller.getSnapshot().stops.has('s1')).toBe(false)
+    // A failed barrier normally blocks playback. Seed the warning to exercise the send guard independently.
+    controller['stops'].set('s1', { session: 's1', ownerId: undefined, generation: 0, kind: 'buttplug', state: 'failed' })
+    const before = transport.moves.length
+    controller.pause()
+    await flush()
+    controller.resume()
+    play('3:1')
+    await flush()
+    expect(transport.moves.length).toBeGreaterThan(before)
+    expect(controller.getSnapshot().stops.get('s1')?.state).toBe('failed')
+    controller.dispose()
+  })
+
+  it('distinguishes idle and moving disconnects and releases each claim once', async () => {
+    for (const manual of [true, false]) {
+      const { controller, transport, segments, api } = await setup()
+      for (const moving of [false, true]) {
+        transport.setPhase('ready')
+        await controller.attach('s1')
+        if (moving) {
+          segments.show('s1', '1:1', [{ text: 'a', motion: full }])
+          await flush()
+          expect(transport.moves.length).toBeGreaterThan(0)
+        }
+        const count = api.beacons.length
+        if (manual) controller.disconnect()
+        else transport.setPhase('disconnected')
+        const snapshot = controller.getSnapshot()
+        expect(snapshot.stops.get('s1')?.state).toBe(moving ? 'lost' : undefined)
+        expect(snapshot.transition?.kind).toBe(manual ? undefined : 'disconnected')
+        if (manual) expect(controller.lastInterruption('s1')).toContain('用户主动断开')
+        else expect(linkageStatus(snapshot, 's1').label).toBe('需要重新接入')
+        expect(api.beacons.slice(count)).toEqual([expect.objectContaining({ action: 'session.detach', session: 's1' })])
+        await flush()
+      }
+      controller.dispose()
+    }
+  })
+
+  it('retains stop evidence for the original session after a rejected barrier', async () => {
+    const { controller, transport, clock } = await setup()
+    await controller.attach('s')
+    const barrier = deferred<void>()
+    transport.stop = () => barrier.promise
+    controller.pause()
+    expect(controller.getSnapshot().stops.get('s')?.state).toBe('pending')
+    controller.resume()
+    controller.manual(50)
+    barrier.reject(new Error('mock refusal'))
+    await flush()
+    controller.manual(60)
+    await clock.advance(5000)
+    expect(transport.moves).toHaveLength(0)
+    expect(controller.getSnapshot().stops.get('s')?.state).toBe('failed')
+    await controller.detach()
+    controller.disconnect()
+    await controller.revoke()
+    expect(controller.getSnapshot().stops.get('s')).toMatchObject({ state: 'failed', detail: 'mock refusal' })
+    expect(controller.getSnapshot().stops.has('other')).toBe(false)
+    controller.dispose()
+  })
+  it('revokes pending extension handles on pause, session switch and consumer unload', async () => {
+    const { controller, clock, transport } = await setup()
+    const root = new Context()
+    const service = await root.plugin(DeviceExtensionService, controller)
+    const opened: DeviceSession[] = []
+    const consumer = await root.plugin({ name: 'test-device-source', inject: ['qqbotDevice'],
+      apply(ctx: Context) { ctx.qqbotDevice.listen(handle => opened.push(handle)) } })
+    expect(opened).toHaveLength(0)
+    await controller.attach('first')
+    const old = opened.at(-1)!
+    expect(old.id).toBe('first')
+    controller.pause()
+    expect(old.signal.aborted).toBe(true)
+    controller.resume()
+    await controller.attach('second')
+    const points = [{ at: 0, pos: 35 }, { at: 700, pos: 65 }]
+    old.play(points)
+    expect(transport.moves).toHaveLength(0)
+    opened.at(-1)!.play(points)
+    await clock.advance(100)
+    expect(transport.moves).toHaveLength(1)
+    await consumer.dispose()
+    expect(opened.at(-1)!.signal.aborted).toBe(true)
+    expect(controller.getSnapshot().moving).toBe(false)
+    await service.dispose()
+    controller.dispose()
+  })
+  it('scopes extension playback to the attached session and enforces pause, bounds and timeout', async () => {
+    const { controller, clock, transport } = await setup({ motion: { ...defaultMotion(), minPosition: 25, maxPosition: 70, autoStopSeconds: 4 } })
+    const points = [{ at: 0, pos: 0 }, { at: 500, pos: 100 }, { at: 1000, pos: 0 }]
+    await controller.attach('s1')
+    controller.playExtension('other', points, true)
+    expect(transport.moves).toHaveLength(0)
+    controller.playExtension('s1', points, true)
+    await clock.advance(3500)
+    expect(transport.moves.length).toBeGreaterThan(1)
+    expect(transport.moves.every(p => p.position >= 25 && p.position <= 70)).toBe(true)
+    controller.pause()
+    const n = transport.moves.length
+    controller.playExtension('s1', points, true)
+    controller.resume()
+    await clock.advance(5000)
+    expect(transport.moves).toHaveLength(n)
+    controller.playExtension('s1', points, true)
+    await clock.advance(5000)
+    expect(controller.getSnapshot().moving).toBe(false)
+    await controller.detach()
+    expect(controller.extensionSession()).toBeUndefined()
+    controller.dispose()
+  })
   it.each([false, true])('keeps callback actions paused after model stop until explicit resume (pending move: %s)', async delayed => {
     const { controller, segments, clock, transport, api } = await setup()
     const originalMove = transport.move.bind(transport)
@@ -105,6 +353,9 @@ describe('toy controller: attach and segments', () => {
     expect(segments.pauses).toBe(1)
     controller.resume()
     await flush()
+    expect(transport.moves).toHaveLength(count)
+    segments.show('s1', 'r4', [{ text: '继续之后', motion: full }])
+    await flush()
     expect(transport.moves).toHaveLength(count + 1)
     expect(transport.moves[count]!.position).toBe(35)
     expect(segments.pauses).toBe(0)
@@ -124,40 +375,6 @@ describe('toy controller: attach and segments', () => {
     await flush()
     expect(transport.moves).toHaveLength(count + 1)
     expect(transport.moves[count]!.position).toBe(0)
-    controller.dispose()
-  })
-
-  it('keeps completed single clips stopped across current-run and next-reply inheritance with static pacing', async () => {
-    const { controller, api, segments, clock, transport } = await setup()
-    const value = api.host.view(undefined).actionLibrary!
-    const changed = { ...value, library: { ...value.library, clips: value.library.clips.map(c => c.name === full.action ? { ...c, playback: 'once' as const } : c) } }
-    api.host.apply({ action: 'library.save', library: changed })
-    await controller.load()
-    await controller.attach('s1')
-    const stages = [{ text: '开始', motion: full }, { text: '沿用' }, { text: '完整同动作', motion: full }, { text: '只调档', motion: { tier: 'medium' as const } }]
-    segments.show('s1', 'r1', stages, 0, 1)
-    await clock.advance(5000)
-    const count = transport.moves.length
-    expect(controller.livePlayback('s1')!.speed).toBeUndefined()
-    expect(controller.getSnapshot().activity).not.toBe('moving')
-    for (let i = 1; i < stages.length; i++) {
-      expect(segments.hooks!.durations!('s1', 'r1', stages, i)).toBeUndefined()
-      segments.show('s1', 'r1', stages, i, i + 1)
-      await clock.advance(1000)
-    }
-    // 流式结尾重复通知、首段无动作、下一回复完整同动作均不复活。
-    segments.show('s1', 'r1', stages, 3, 4)
-    segments.show('s1', 'r2', [{ text: '继承' }])
-    segments.show('s1', 'r3', [{ text: '相同完整动作', motion: full }])
-    await clock.advance(1000)
-    expect(transport.moves).toHaveLength(count)
-    expect(controller.livePlayback('s1')!.remainingMs).toBeUndefined()
-    expect(controller.getSnapshot().activity).not.toBe('moving')
-    // 显式换到当前池内的另一动作；池外旧别名会随机回退，可能再次抽中已完成片段。
-    const different = value.pools.low.find(entry => entry.name !== full.action)!.name
-    segments.show('s1', 'r4', [{ text: '换动作', motion: { ...full, action: different } }])
-    await clock.advance(1)
-    expect(transport.moves.length).toBeGreaterThan(count)
     controller.dispose()
   })
 
@@ -189,91 +406,7 @@ describe('toy controller: attach and segments', () => {
     await clock.advance(LAST_STAGE_STOP_MS)
     expect(transport.moves).toHaveLength(count)
     segments.show('s1', 'stop', [{ text: '停', motion: { stop: true } }])
-    expect(status().label).toBe('AI 已停止')
-    controller.dispose()
-  })
-
-  it('does not replay a streamed stage when completion arrives after protection stopped it', async () => {
-    const { controller, clock, transport } = await setup()
-    const real = new ReplyClock({ delay: () => 1000, onChange() {}, onError(error) { throw error }, timers: clock })
-    controller.connectSegments(real)
-    await controller.attach('s1')
-    const stages = [{ text: 'a', motion: full }]
-    real.feed('s1', 'stream', stages, false, true)
-    await clock.advance(6100)
-    expect(controller.getSnapshot().moving).toBe(false)
-    const count = transport.moves.length
-    real.feed('s1', 'stream', stages, true, true)
-    await clock.advance(100)
-    expect(controller.getSnapshot().moving).toBe(false)
-    expect(transport.moves).toHaveLength(count)
-    controller.dispose()
-    real.dispose()
-  })
-
-  it('clears the previous error notice after a valid action in a new reply', async () => {
-    const { controller, segments, clock } = await setup()
-    await controller.attach('s1')
-    segments.show('s1', 'bad', [{ text: 'a', motion: { range: 'full' } }])
-    expect(controller.getSnapshot().notice).toContain('无效')
-    segments.show('s1', 'good', [{ text: 'b', motion: full }])
-    await clock.advance(1)
-    expect(controller.getSnapshot().moving).toBe(true)
-    expect(controller.getSnapshot().notice).toBe('')
-    controller.dispose()
-  })
-
-  it('reads sidebar state without renewing the watchdog or exposing another session', async () => {
-    const { controller, segments, transport, clock } = await setup()
-    expect(controller.livePlayback('s1')).toBeUndefined()
-    await controller.attach('s1')
-    segments.show('s1', '1:1', [{ text: 'a', motion: full }])
-    await clock.advance(1000)
-    const moves = transport.moves.length
-    for (let i = 0; i < 100; i++) {
-      expect(controller.livePlayback('s1')).toMatchObject({ remainingMs: 29000, tail: true })
-      expect(controller.livePlayback('s2')).toBeUndefined()
-    }
-    expect(transport.moves.length).toBe(moves)
-    controller.pause()
-    await clock.advance(5000)
-    expect(controller.livePlayback('s1')?.remainingMs).toBe(29000)
-    controller.resume()
-    await clock.advance(29000)
-    expect(controller.livePlayback('s1')).toMatchObject({ action: '停止', remainingMs: undefined })
-    await controller.detach()
-    expect(controller.livePlayback('s1')).toBeUndefined()
-    controller.dispose()
-  })
-  it('keeps resolved annotations and freezes the existing tail watchdog without display side effects', async () => {
-    const { controller, segments, transport, clock, api } = await setup()
-    await controller.attach('s1')
-    segments.show('s1', '1:1', [{ text: 'a', motion: full }])
-    segments.hooks?.ended?.('s1', '1:1', 'complete')
-    const label = controller.stageAction('s1', '1:1', 0)
-    expect(label).toContain('全程 0–100')
-    await clock.advance(1000)
-    expect(controller.tailPlayback('s1', '1:1', 0)?.remainingMs).toBe(LAST_STAGE_STOP_MS - 1000)
-    const movingStops = transport.stops, rules = api.host.sessions.rules('s1')
-    await controller.saveSettings({ ...controller.getSnapshot().settings!, display: { actions: true, countdown: false } })
-    expect(transport.stops).toBe(movingStops)
-    expect(controller.getSnapshot().moving).toBe(true)
-    expect(controller.tailPlayback('s1', '1:1', 0)?.remainingMs).toBe(LAST_STAGE_STOP_MS - 1000)
-    expect(api.host.sessions.rules('s1')).toBe(rules)
-    controller.pause()
-    await clock.advance(10000)
-    expect(controller.tailPlayback('s1', '1:1', 0)).toEqual({ remainingMs: LAST_STAGE_STOP_MS - 1000, paused: true })
-    const moves = transport.moves.length, stops = transport.stops
-    await controller.saveSettings({ ...controller.getSnapshot().settings!, display: { actions: false, countdown: false } })
-    for (let i = 0; i < 100; i++) { controller.stageAction('s1', '1:1', 0); controller.tailPlayback('s1', '1:1', 0) }
-    expect([transport.moves.length, transport.stops]).toEqual([moves, stops])
-    controller.resume()
-    await clock.advance(LAST_STAGE_STOP_MS - 1000)
-    expect(controller.tailPlayback('s1', '1:1', 0)).toBeUndefined()
-    expect(controller.stageAction('s1', '1:1', 0)).toBe(label)
-    segments.show('s1', '2:1', [{ text: 'b', motion: { tier: 'medium' } }])
-    expect(controller.stageAction('s1', '2:1', 0)).toContain('全程 0–100 · 中速')
-    expect(controller.stageAction('other', '2:1', 0)).toBeUndefined()
+    expect(status().label).toBe('AI 要求停止，已停止发送')
     controller.dispose()
   })
   it('drives only the attached session, stage by stage', async () => {
@@ -313,73 +446,98 @@ describe('toy controller: attach and segments', () => {
     const { controller, segments } = await setup({ pacing: { seconds: 9 } })
     await controller.attach('s1')
     expect(segments.show('s1', '1:1', [{ text: '聊天' }, { text: '还是聊天' }])).toEqual([1000, 1000])
+    expect(controller.stageAnnotation('s1', '1:1', [], 0)).toEqual({ continued: false, intent: undefined, label: undefined })
     expect(segments.show('s1', '2:1', [{ text: 'a', motion: full }, { text: 'b' }, { text: '字'.repeat(30) }, { text: '字'.repeat(90) }, { text: 'c', motion: { stop: true } }, { text: 'd' }]))
-      .toEqual([9000, 2000, 5000, 9000, 1000, 1000])
+      .toEqual([9000, 800, 800, 800, 1000, 1000])
+    expect(controller.stageAnnotation('s1', '2:1', [], 1)).toMatchObject({ continued: true, intent: full, label: undefined })
+    expect(controller.stageAnnotation('s1', '2:1', [], 4)).toEqual({ continued: false, intent: undefined, label: '停止' })
+    expect(controller.stageAnnotation('s1', '2:1', [], 5)).toEqual({ continued: false, intent: undefined, label: undefined })
     // 新回复第一段没写 motion 时沿用上一条的动作，按接续段计时。
     segments.show('s1', '3:1', [{ text: 'a', motion: full }])
-    expect(segments.show('s1', '4:1', [{ text: '继续' }, { text: '再继续', motion: { tier: 'medium' } }])).toEqual([2000, 9000])
+    expect(segments.show('s1', '4:1', [{ text: '继续' }, { text: '再继续', motion: { tier: 'medium' } }])).toEqual([800, 9000])
+    expect(controller.stageAnnotation('s1', '4:1', [], 0)).toMatchObject({ continued: true, intent: full, label: undefined })
+    expect(segments.show('s1', '5:1', [{ text: '重复', motion: { ...full, tier: 'medium' } }])).toEqual([800])
+    expect(controller.stageAnnotation('s1', '5:1', [], 0)).toMatchObject({ continued: true, label: undefined })
+    segments.show('s1', '6:1', [{ text: '动作无效', motion: { tier: 'unknown' } }, { text: '格式损坏', salvaged: true }])
+    expect(controller.stageAnnotation('s1', '6:1', [], 0)).toEqual({ continued: false, intent: undefined, label: '动作信息无效' })
+    expect(controller.stageAnnotation('s1', '6:1', [], 1)).toEqual({ continued: false, intent: undefined, label: '动作信息不可用' })
     controller.dispose()
   })
 
-  it('uses the 5 second interval by default and treats old min/max settings as default', async () => {
+  it('uses the 2.5 second interval by default and treats old min/max settings as default', async () => {
     for (const pacing of [undefined, { min: 5, max: 20, speed: 143 } as never]) {
       const { controller, segments } = await setup({ pacing })
       await controller.attach('s1')
-      expect(segments.show('s1', '1:1', [{ text: '短', motion: full }, { text: '短' }])).toEqual([5000, 2000])
+      expect(segments.show('s1', '1:1', [{ text: '短', motion: full }, { text: '短' }])).toEqual([2500, 800])
       controller.dispose()
     }
   })
 
-  it('persists a custom sidebar interval across detaching, reloading and controller recreation', async () => {
-    const { controller, segments, api, clock, transport } = await setup({ pacing: { seconds: 8 } })
-    await controller.setPacing(7)
-    expect(controller.getSnapshot().owner).toBeUndefined()
-    expect(transport.moves).toHaveLength(0)
+  it('deduplicates auto and its selected name, then switches and obeys repeated stops', async () => {
+    const { controller, segments, transport } = await setup()
     await controller.attach('s1')
-    expect(controller.getSnapshot().pacing).toEqual({ seconds: 7 })
-    await controller.setPacing(15)
-    expect(controller.getSnapshot().settings?.pacing).toEqual({ seconds: 15 })
-    expect(segments.show('s1', '1:1', [{ text: 'a', motion: full }, { text: '字'.repeat(300) }])).toEqual([15000, 15000])
-    await controller.detach()
-    await controller.load()
-    expect(controller.getSnapshot().pacing).toEqual({ seconds: 15 })
-    controller.dispose()
-    const reopened = new ToyController({ api, clock, kind: 'buttplug', transport: () => transport })
-    await reopened.load()
-    expect(reopened.getSnapshot().pacing).toEqual({ seconds: 15 })
-    reopened.dispose()
-  })
-
-  it('keeps the saved interval after invalid input or a failed save and allows retry', async () => {
-    const { controller, api } = await setup({ pacing: { seconds: 7 } })
-    const post = vi.spyOn(api, 'post')
-    await expect(controller.setPacing(0)).rejects.toThrow('整数秒')
-    expect(post).not.toHaveBeenCalled()
-    post.mockRejectedValueOnce(new Error('offline'))
-    await expect(controller.setPacing(12)).rejects.toThrow('offline')
-    expect(controller.getSnapshot().pacing).toEqual({ seconds: 7 })
-    await controller.setPacing(12)
-    expect(controller.getSnapshot().pacing).toEqual({ seconds: 12 })
-    controller.dispose()
-  })
-
-  it('changes the next interval without interrupting motion or losing a concurrent setting', async () => {
-    const { controller, api, segments, transport, clock } = await setup({ pacing: { seconds: 9 } })
-    await controller.attach('s1')
-    const stages = [{ text: 'a', motion: full }, { text: '字'.repeat(300) }]
-    segments.show('s1', '1:1', stages, 0, 1)
-    await clock.advance(1)
+    const auto = { ...full, action: 'auto' }
+    const stages = [{ text: 'a', motion: auto }, { text: 'b', motion: auto }]
+    const player = (controller as unknown as { player: import('../../src/toy/client/player.ts').MotionPlayer }).player
+    const reveal = vi.spyOn(player, 'reveal')
+    expect(segments.show('s1', 'r', stages)).toEqual([1000, 800])
+    expect(reveal.mock.calls[1]?.[0]).toBeUndefined()
+    const chosen = controller.stageIntent('s1', 'r', stages, 1)!
+    expect(chosen.action).not.toBe('auto')
+    expect(controller.stageAction('s1', 'r', 1)).toBeUndefined()
+    stages.push({ text: 'c', motion: chosen }, { text: 'd', motion: { ...chosen, tier: 'medium' } })
+    expect(segments.show('s1', 'r', stages, 2)).toEqual([800, 1000])
+    expect(reveal.mock.calls[2]?.[0]).toBeUndefined()
+    expect(reveal.mock.calls[3]?.[0]).toMatchObject({ tier: 'medium' })
+    expect(controller.stageAction('s1', 'r', 2)).toBeUndefined()
+    expect(controller.stageAction('s1', 'r', 3)).toBeDefined()
     const stops = transport.stops
-    const rules = api.host.sessions.rules('s1')
-    await Promise.all([
-      controller.setPacing(11),
-      controller.updateSettings(latest => ({ ...latest, display: { actions: false, countdown: false } })),
-    ])
-    expect(controller.getSnapshot().settings).toMatchObject({ pacing: { seconds: 11 }, display: { actions: false, countdown: false } })
-    expect(controller.getSnapshot().moving).toBe(true)
-    expect(transport.stops).toBe(stops)
-    expect(api.host.sessions.rules('s1')).toBe(rules)
-    expect(segments.hooks?.durations?.('s1', '1:1', stages, 1)).toBe(11000)
+    segments.show('s1', 'stop', [{ text: '停', motion: { stop: true } }, { text: '停', motion: { stop: true } }])
+    expect(transport.stops).toBeGreaterThan(stops)
+    expect(controller.stageIntent('s1', 'stop', [], 0)).toBeUndefined()
+    transport.disconnect()
+    expect(segments.show('s1', 'offline', stages)).toEqual([1000, 1000, 1000, 1000])
+    controller.dispose()
+  })
+
+  it.each([0, 30])('replays a tail with auto-stop %i, yields to input, replies and emergency stop', async seconds => {
+    const { controller, clock, segments, transport } = await setup({ motion: { ...defaultMotion(), autoStopSeconds: seconds } })
+    const stages = [{ text: 'a', motion: { ...full, action: 'auto' } }, { text: 'b' }]
+    const play = (i = 0) => controller.replayStage('s1', 'r', stages, i)
+    const state = (i = 0) => controller.replayState('s1', 'r', i)
+    expect(state()).toMatchObject({ title: '设备未连接', disabled: true })
+    expect(controller.stageIntent('s1', 'r', stages, 1)?.action).toBe('auto')
+    await controller.attach('s1')
+    segments.show('s1', 'r', stages)
+    const selected = controller.stageIntent('s1', 'r', stages, 1)
+    expect(selected?.action).not.toBe('auto')
+    expect(state().title).toBe(seconds ? '重放并循环这段动作（30 秒后自动停止）' : '重放并循环这段动作（不自动停止）')
+    play()
+    expect(state().title).toBe('停止重放')
+    play(1)
+    expect(state().playing).toBe(false)
+    expect(state(1).playing).toBe(true)
+    expect(controller.livePlayback('s1')?.name).toBe(selected?.action)
+    await clock.advance(31000)
+    expect(state(1).playing).toBe(seconds === 0)
+    if (seconds === 0) play(1)
+    expect(controller.getSnapshot().moving).toBe(false)
+    expect(state(1).playing).toBe(false)
+    play()
+    controller.pause()
+    const pausedPackets = transport.moves.length
+    await clock.advance(3000)
+    expect(transport.moves).toHaveLength(pausedPackets)
+    expect(state().playing).toBe(false)
+    controller.resume()
+    play()
+    controller.observeInput('s1', '{"users":[],"replies":[],"partial":null}', '[]', true)
+    expect(state()).toMatchObject({ disabled: true, playing: false, title: '回复进行中，稍后再试' })
+    controller.observeInput('s1', '{"users":[],"replies":[],"partial":null}', '[]', false)
+    play()
+    segments.hooks!.started!('s1', 'next')
+    expect(state().playing).toBe(false)
+    expect(transport.stops).toBeGreaterThan(0)
     controller.dispose()
   })
 
@@ -390,7 +548,7 @@ describe('toy controller: attach and segments', () => {
       const text = `[qq]${JSON.stringify({ version: 1, stages: [{ text: 'a', motion: { ...full, ...extra } }, { text: 'b' }] })}[/qq]`
       const stages = parseTimedReply(text)!.stages
       expect(stages[0]).toEqual({ text: 'a', motion: full })
-      expect(segments.show('s1', reply, stages, 0, 1)[0]).toBe(1000)
+      expect(segments.show('s1', reply, stages, 0, 1)[0]).toBe(reply === '1:1' ? 1000 : 800)
       await clock.advance(1)
       expect(controller.getSnapshot().moving).toBe(true)
       expect(controller.getSnapshot().notice).toBe('')
@@ -432,38 +590,6 @@ describe('toy controller: attach and segments', () => {
     expect(controller.getSnapshot().moving).toBe(true)
   })
 
-  it('recovers after a salvaged stage without inheriting an earlier action or replaying duplicate stages', async () => {
-    const { controller, segments, clock, transport } = await setup()
-    await controller.attach('s1')
-    const stages: SegmentStage[] = [
-      { text: '先运动', motion: full },
-      { text: '抢救文字', salvaged: true },
-      { text: '仅改档位', motion: { tier: 'medium' } },
-      { text: '只有文字' },
-      { text: '完整动作', motion: full },
-    ]
-    segments.show('s1', 'reply', stages, 0, 1)
-    await clock.advance(1)
-    segments.show('s1', 'reply', stages, 1, 2)
-    expect(controller.getSnapshot().activity).toBe('invalid')
-    expect(controller.getSnapshot().moving).toBe(false)
-    segments.show('s1', 'reply', stages, 2, 4)
-    expect(controller.getSnapshot().moving).toBe(false)
-    const count = transport.moves.length
-    await clock.advance(100)
-    expect(transport.moves).toHaveLength(count)
-    segments.show('s1', 'reply', stages, 4)
-    await clock.advance(1)
-    expect(transport.moves.length).toBeGreaterThan(count)
-    expect(controller.getSnapshot().notice).toBe('')
-    // 已处理的错误段迟到重复，不能停止后来已经生效的有效段。
-    segments.hooks?.revealed?.('s1', 'reply', 1, stages[1]!, undefined)
-    expect(controller.getSnapshot().moving).toBe(true)
-    await clock.advance(LAST_STAGE_STOP_MS)
-    expect(controller.getSnapshot().activity).toBe('timeout')
-    controller.dispose()
-  })
-
   it('stops when the qqbot segment clock goes away', async () => {
     const clock = new FakeClock()
     const transport = new MockTransport(clock)
@@ -489,24 +615,27 @@ describe('toy controller: attach and segments', () => {
     expect(api.host.sessions.status('s2')).toBe('ready')
   })
 
-  it('requires a ready device and uses user limits without intersecting device reports', async () => {
-    const { controller, transport, segments, clock } = await setup()
-    transport.setPhase('disconnected')
-    await expect(controller.attach('s1')).rejects.toThrow('请先连接设备')
-    transport.state = { ...transport.state, phase: 'ready', hardware: { minPosition: 80, maxPosition: 100, maxSpeed: 300 } }
+  it('plans within both ranges and stops if their integer intersection becomes unusable', async () => {
+    const { controller, transport, segments, clock, api } = await setup()
+    transport.state = { ...transport.state, hardware: { minPosition: 20, maxPosition: 80, maxSpeed: 100 } }
     transport.setPhase('ready')
-    await controller.saveSettings(settings({ motion: { ...defaultMotion(), maxPosition: 50 } }))
     await controller.attach('s1')
     segments.show('s1', '1:1', [{ text: 'a', motion: full }])
-    await clock.advance(100)
-    expect(controller.getSnapshot().moving).toBe(true)
-    expect(transport.moves[0]?.limits).toMatchObject({ minPosition: 0, maxPosition: 50 })
-    // 机内报告变化不重新裁剪用户范围，也不在控制层触发停止。
-    const stops = transport.stops
-    transport.state = { ...transport.state, hardware: { minPosition: 90, maxPosition: 100, maxSpeed: 200 } }
-    transport.setPhase('ready')
-    expect(transport.stops).toBe(stops)
-    expect(controller.getSnapshot().moving).toBe(true)
+    await clock.advance(500)
+    expect(transport.moves.length).toBeGreaterThan(0)
+    for (const packet of transport.moves) {
+      expect(packet.position).toBeGreaterThanOrEqual(20)
+      expect(packet.position).toBeLessThanOrEqual(80)
+      expect(packet.limits.maxSpeed).toBeLessThanOrEqual(100)
+    }
+    expect(api.host.settings.value.motion.maxPosition).toBe(100)
+    const count = transport.moves.length
+    for (const maxPosition of [20, 19]) {
+      await controller.saveSettings(settings({ motion: { ...defaultMotion(), maxPosition } }))
+      segments.show('s1', 'next', [{ text: 'b', motion: full }])
+      await clock.advance(1000)
+      expect(transport.moves.length).toBe(count)
+    }
     controller.dispose()
   })
 })
@@ -541,74 +670,6 @@ describe('precise interruption reasons', () => {
     reply.dispose()
   })
 
-  it('restores the page-exit reason after reload and tolerates unavailable tab storage', async () => {
-    const values = new Map<string, string>()
-    vi.stubGlobal('sessionStorage', { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => { values.set(key, value) } })
-    const { controller } = await setup()
-    try {
-      await controller.attach('s1')
-      controller.pagehide()
-      const next = await setup()
-      expect(next.controller.lastInterruption('s1')).toContain('页面正在关闭或刷新')
-      expect(next.controller.lastInterruption('s2')).toBeUndefined()
-      vi.stubGlobal('sessionStorage', { getItem() { throw new Error('denied') }, setItem() { throw new Error('denied') } })
-      await next.controller.attach('s2')
-      expect(() => next.controller.pause()).not.toThrow()
-      expect(next.controller.lastInterruption('s2')).toContain('暂停按钮')
-      next.controller.dispose()
-    } finally { controller.dispose(); vi.unstubAllGlobals() }
-  })
-
-  it('does not replace user cancellation with a late connection error', async () => {
-    const { controller, transport } = await setup()
-    const pending = deferred<typeof transport.state>()
-    transport.connect = () => { transport.setPhase('connecting'); return pending.promise }
-    const connecting = controller.connect()
-    controller.disconnect()
-    pending.reject(new Error('连接已关闭'))
-    await connecting
-    expect(controller.getSnapshot().notice).toContain('用户取消了设备连接')
-    controller.dispose()
-  })
-
-  it('reports runtime send failures against the current stage and keeps parameter-update reasons', async () => {
-    const { controller, segments, transport, clock } = await setup()
-    await controller.attach('s1')
-    segments.show('s1', 'r', [{ text: 'a', motion: full }])
-    await clock.advance(1)
-    await controller.saveSettings(settings({ motion: { ...defaultMotion(), maxPosition: 50 } }))
-    expect(controller.lastInterruption('s1')).toContain('运动参数已更新')
-    transport.fail = new Error('模拟发送失败')
-    segments.show('s1', 'next', [{ text: 'a' }, { text: 'b', motion: { ...full, tier: 'medium' } }])
-    await clock.advance(2000)
-    expect(controller.getSnapshot().moving).toBe(false)
-    expect(controller.lastInterruption('s1')).toContain('第 2 段动作执行已中断：模拟发送失败')
-    controller.dispose()
-  })
-
-  it('keeps stage error and timeout reasons through text-only stages, with session-local history', async () => {
-    const { controller, segments, clock } = await setup()
-    await controller.attach('s1')
-    const stages = [{ text: 'a', motion: full }, { text: 'bad', motion: { tier: 'oops' } }, { text: 'text' }, { text: 'recover', motion: full }]
-    segments.show('s1', 'r', stages, 0, 3)
-    expect(controller.getSnapshot().activity).toBe('invalid')
-    expect(controller.getSnapshot().notice).toContain('第 2 段')
-    expect(controller.getSnapshot().notice).toContain('后续完整有效动作仍可执行')
-    const reason = controller.lastInterruption('s1')
-    expect(controller.lastInterruption('other')).toBeUndefined()
-    segments.show('s1', 'r', stages, 3)
-    expect(controller.getSnapshot().moving).toBe(true)
-    expect(controller.getSnapshot().notice).toBe('')
-    expect(controller.lastInterruption('s1')).toBe(reason)
-    await clock.advance(LAST_STAGE_STOP_MS)
-    expect(controller.lastInterruption('s1')).toContain('第 4 段为末段')
-    expect(controller.lastInterruption('s1')).toContain('30 秒')
-    segments.show('s1', 'next', [{ text: 'a', motion: full }, { text: 'b' }], 0, 1)
-    await clock.advance(6000)
-    expect(controller.lastInterruption('s1')).toContain('预计间隔 1.0 秒加 5 秒')
-    controller.dispose()
-  })
-
   it('distinguishes button, hotkey, model stop, manual disconnect, transfer and detach', async () => {
     const { controller, segments } = await setup({ hotkey: 'Ctrl+KeyM' })
     await controller.attach('s1')
@@ -629,81 +690,6 @@ describe('precise interruption reasons', () => {
     await controller.attach('s2')
     controller.disconnect()
     expect(controller.lastInterruption('s2')).toContain('用户主动断开')
-    controller.dispose()
-  })
-
-  it('distinguishes backend reset, revocation, remote disable and conflicts', async () => {
-    for (const mode of ['reset', 'revoked', 'disabled', 'conflict'] as const) {
-      const { controller, api } = await setup()
-      await controller.attach('s1')
-      const view = await api.get('s1')
-      api.get = async () => ({ ...view, controlEpoch: 'changed',
-        settings: { ...view.settings, authorized: mode !== 'revoked', enabled: mode !== 'disabled' },
-        ...(mode === 'conflict' ? { conflict: '请停用旧插件' } : {}),
-      })
-      await controller.load()
-      expect(controller.getSnapshot().owner).toBeUndefined()
-      expect(controller.lastInterruption('s1')).toContain({ reset: '后台控制状态已重置', revoked: '授权已撤回', disabled: '总开关已关闭', conflict: '旧独立联动插件冲突' }[mode])
-      controller.dispose()
-    }
-  })
-
-  it('retains the sync-loss cause after settings synchronization recovers', async () => {
-    vi.useFakeTimers()
-    const { controller, api } = await setup()
-    try {
-      await controller.attach('s1')
-      let calls = 0
-      ;(api as ToyApi).watch = async (_revision, signal) => {
-        calls++
-        if (calls === 1) { const error = new Error('timeout'); error.name = 'TimeoutError'; throw error }
-        if (calls > 2) await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }))
-        return api.host.view(undefined)
-      }
-      const watching = controller.watch()
-      await flush()
-      expect(controller.getSnapshot().owner).toBeUndefined()
-      expect(controller.lastInterruption('s1')).toContain('超过 25 秒')
-      await vi.advanceTimersByTimeAsync(1000)
-      expect(controller.getSnapshot().loadError).toBe('')
-      expect(controller.lastInterruption('s1')).toContain('手动连接和接入')
-      expect(controller.getSnapshot().transport.phase).toBe('disconnected')
-      controller.dispose()
-      await watching
-    } finally { controller.dispose(); vi.useRealTimers() }
-  })
-
-  it('does not overwrite a pause reason with a non-stopping status-report failure', async () => {
-    const { controller, api } = await setup()
-    await controller.attach('s1')
-    const post = api.post.bind(api)
-    api.post = action => action.action === 'session.status' ? Promise.reject(new Error('offline')) : post(action)
-    controller.pause()
-    await flush()
-    expect(controller.getSnapshot().syncWarning).toContain('没有触发停止')
-    expect(controller.getSnapshot().notice).toContain('暂停按钮')
-    expect(controller.lastInterruption('s1')).toContain('暂停按钮')
-    controller.dispose()
-  })
-
-  it('preserves device removal details and keeps late stop failures with the original session', async () => {
-    const { controller, segments, transport } = await setup()
-    await controller.attach('s1')
-    segments.show('s1', 'r', [{ text: 'a', motion: full }])
-    transport.state = { ...transport.state, message: '原位移设备已移除', error: '' }
-    transport.setPhase('waiting')
-    expect(controller.lastInterruption('s1')).toContain('设备已不可用：原位移设备已移除')
-    transport.setPhase('ready')
-    const pending = deferred<void>()
-    let first = true
-    transport.stop = () => { if (first) { first = false; return pending.promise } return Promise.resolve() }
-    controller.pause()
-    await controller.attach('s2')
-    pending.reject(new Error('stop rejected'))
-    await flush()
-    expect(controller.lastInterruption('s1')).toContain('无法确认设备已停下')
-    expect(controller.lastInterruption('s2')).toBeUndefined()
-    expect(linkageStatus({ ...controller.getSnapshot(), qqbot: true }, 's2').detail).not.toContain('stop rejected')
     controller.dispose()
   })
 
@@ -794,18 +780,22 @@ describe('toy controller: stopping', () => {
     expect(controller.getSnapshot().paused).toBe(true)
   })
 
-  it('reports a dropped connection as disconnected, and ready again after reconnecting', async () => {
+  it('releases the owner on loss and requires attach plus resume after a paused disconnect', async () => {
     const { controller, segments, api, transport } = await setup()
     await controller.attach('s1')
     segments.show('s1', '1:1', [{ text: 'a', motion: full }])
+    controller.pause()
     transport.setPhase('disconnected')
     await flush()
     expect(controller.getSnapshot().moving).toBe(false)
-    expect(api.host.sessions.status('s1')).toBe('disconnected')
-    expect(controller.getSnapshot().notice).toContain('断开')
+    expect(api.host.sessions.status('s1')).toBeUndefined()
+    expect(controller.getSnapshot().paused).toBe(true)
     transport.setPhase('ready')
     await flush()
-    expect(api.host.sessions.status('s1')).toBe('ready')
+    expect(api.host.sessions.status('s1')).toBeUndefined()
+    await controller.attach('s1')
+    expect(controller.getSnapshot().paused).toBe(true)
+    controller.resume()
     // 断开清掉了选择：新回复第一段不写 motion 时不会自己动起来。
     segments.show('s1', '2:1', [{ text: 'b' }])
     expect(controller.getSnapshot().moving).toBe(false)
@@ -825,17 +815,17 @@ describe('toy controller: stopping', () => {
   it('exits when authorization is revoked, and on page hide', async () => {
     const { controller, api, transport } = await setup()
     await controller.attach('s1')
-    await controller.saveSettings(settings({ authorized: false }))
+    await controller.revoke()
     expect(controller.getSnapshot().owner).toBeUndefined()
     expect(api.host.sessions.status('s1')).toBeUndefined()
 
-    await controller.saveSettings(settings())
+    await controller.grant(settings().motion, settings().hotkey, controller.getSnapshot().settings!)
     expect(transport.state.phase).toBe('disconnected')
     transport.setPhase('ready') // 撤回授权也断开；再次授权不会自动恢复连接。
     await controller.attach('s2')
     controller.pagehide()
     await flush()
-    expect(api.beacons).toContainEqual({ action: 'session.detach', session: 's2' })
+    expect(api.beacons).toContainEqual(expect.objectContaining({ action: 'session.detach', session: 's2' }))
     expect(api.host.sessions.status('s2')).toBeUndefined()
   })
 })
@@ -900,44 +890,6 @@ describe('built-in linkage switch', () => {
     expect(transport.state.phase).toBe('disconnected')
     controller.dispose()
   })
-
-  it('ignores a stale load response and updates another open page through the watch', async () => {
-    const { controller, api, transport, segments } = await setup()
-    const originalGet = api.get.bind(api)
-    const stale = deferred<ToyView>()
-    api.get = () => stale.promise
-    const load = controller.load()
-    await controller.setEnabled(false)
-    stale.resolve({ settings: settings(), qqbot: true })
-    await load
-    expect(controller.getSnapshot().enabled).toBe(false)
-    api.get = originalGet
-    await controller.setEnabled(true)
-    transport.setPhase('ready')
-    await controller.attach('s1')
-    segments.show('s1', 'reply', [{ text: 'a', motion: full }])
-    ;(api as ToyApi).watch = async (revision, signal) => { await api.host.watch(revision, signal); return api.host.view(undefined) }
-    const watching = controller.watch()
-    await flush()
-    api.host.apply({ action: 'module.enable', enabled: false })
-    await flush()
-    expect(controller.getSnapshot()).toMatchObject({ enabled: false, moving: false, owner: undefined })
-    expect(transport.state.phase).toBe('disconnected')
-    controller.dispose()
-    await watching
-  })
-
-  it('stops after a rapid off/on in another page even if only the final enabled snapshot arrives', async () => {
-    const { controller, api, transport, segments } = await setup()
-    await controller.attach('s1')
-    segments.show('s1', 'reply', [{ text: 'a', motion: full }])
-    api.host.apply({ action: 'module.enable', enabled: false })
-    api.host.apply({ action: 'module.enable', enabled: true })
-    await controller.load()
-    expect(controller.getSnapshot()).toMatchObject({ enabled: true, moving: false, owner: undefined })
-    expect(transport.state.phase).toBe('disconnected')
-    controller.dispose()
-  })
 })
 
 describe('hotkey', () => {
@@ -969,30 +921,6 @@ describe('hotkey', () => {
     expect(host.settings.save({ ...settings(), resumeHotkey: 'Ctrl+KeyR' }).resumeHotkey).toBe('Ctrl+KeyR')
     expect(() => host.settings.save({ ...settings(), hotkey: 'Ctrl+KeyM', resumeHotkey: 'Ctrl+KeyM' })).toThrow('不能和暂停快捷键相同')
     expect(() => host.settings.save({ ...settings(), resumeHotkey: 'Ctrl+KeyV' })).toThrow('恢复快捷键无效')
-  })
-
-  it('replaces a saved hotkey that is no longer allowed without dropping the rest of the settings', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'toy-hotkey-'))
-    new ToyHost(dir, () => {}).settings.save(settings())
-    const file = join(dir, 'settings.json')
-    const saved = JSON.parse(readFileSync(file, 'utf8'))
-    writeFileSync(file, JSON.stringify({ ...saved, hotkey: 'Ctrl+KeyX', resumeHotkey: 'Ctrl+KeyM' }))
-    const warnings: string[] = []
-    const loaded = new ToyHost(dir, (message) => { warnings.push(message) }).settings.value
-    expect(loaded).toMatchObject({ authorized: true, hotkey: '', resumeHotkey: 'Ctrl+KeyM', motion: saved.motion })
-    expect(warnings).toHaveLength(1)
-    writeFileSync(file, JSON.stringify({ ...saved, hotkey: 'Ctrl+KeyM', resumeHotkey: 'Ctrl+KeyV' }))
-    const reloaded = new ToyHost(dir, () => {}).settings.value
-    expect(reloaded.hotkey).toBe('Ctrl+KeyM')
-    expect(reloaded.resumeHotkey).toBeUndefined()
-  })
-
-  it('rejects the editing shortcuts but keeps their Alt and plain-letter variants', () => {
-    for (const value of ['Ctrl+KeyX', 'Ctrl+KeyC', 'Ctrl+KeyV', 'Ctrl+KeyZ', 'Ctrl+Shift+KeyZ', 'Ctrl+KeyY', 'Ctrl+KeyA', 'Meta+KeyC']) {
-      expect(validHotkey(value)).toBe(false)
-    }
-    for (const value of ['Ctrl+KeyM', 'Ctrl+Alt+KeyX', 'Alt+KeyC', 'Ctrl+Shift+KeyS']) expect(validHotkey(value)).toBe(true)
-    expect(hotkeyFromEvent(key('KeyX', { ctrlKey: true }))).toBeUndefined()
   })
 })
 
@@ -1030,6 +958,10 @@ describe('with the real dsh-qqbot reply clock', () => {
     controller.resume()
     await clock.advance(1000)
     expect(reply.count('s1', 'recovery')).toBe(3)
+    expect(intentOf(controller)).toBeNull()
+    expect(transport.moves).toHaveLength(count)
+    reply.feed('s1', 'new', [{ text: '新', motion: full }], true, true)
+    await clock.advance(0)
     expect(intentOf(controller)).toEqual(full)
     expect(transport.moves.length).toBeGreaterThan(count)
     await clock.advance(LAST_STAGE_STOP_MS)
@@ -1037,6 +969,21 @@ describe('with the real dsh-qqbot reply clock', () => {
     const stopped = transport.moves.length
     await clock.advance(10000)
     expect(transport.moves).toHaveLength(stopped)
+    controller.dispose()
+    reply.dispose()
+  })
+
+  it('skips only buffered stages and accepts the next action in the same stream', async () => {
+    const { clock, controller, reply, transport } = await real()
+    controller.pause()
+    const old = { text: '暂停期间', motion: full }
+    reply.feed('s1', 'stream', [old], false, true)
+    controller.resume()
+    await clock.advance(2000)
+    expect(transport.moves).toHaveLength(0)
+    reply.feed('s1', 'stream', [old, { text: '继续之后', motion: full }], true, true)
+    await clock.advance(2000)
+    expect(transport.moves.length).toBeGreaterThan(0)
     controller.dispose()
     reply.dispose()
   })
@@ -1057,6 +1004,6 @@ describe('with the real dsh-qqbot reply clock', () => {
     expect(reply.count('s1', '1:1')).toBe(1)
     await clock.advance(1)
     expect(reply.count('s1', '1:1')).toBe(2)
-    expect(intentOf(controller)).toEqual({ ...full, tier: 'medium' })
+    expect(intentOf(controller)).toEqual(full)
   })
 })

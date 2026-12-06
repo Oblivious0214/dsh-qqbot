@@ -3,7 +3,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { networkInterfaces } from 'node:os'
 import type { PhoneAction, PhoneNetwork, PhoneView } from '../phone-types.ts'
-import { isRecord, readJson, writeJson } from '../storage.ts'
+import { isRecord, readGeneration, readJson, writeJson } from '../storage.ts'
 import { createGateway, isPrivateAddress, validCode, type GatewayOptions, type PhoneGateway } from './gateway.ts'
 
 export const networks = (): PhoneNetwork[] => Object.entries(networkInterfaces()).flatMap(([name, addresses]) =>
@@ -27,8 +27,16 @@ export class PhoneController {
   private resetting = false
   private queue: Promise<unknown> = Promise.resolve()
   constructor(private readonly options: ControllerOptions) {
+  }
+  private generation = -1
+  private load(): void {
+    if (this.generation === readGeneration(this.options.file)) return
+    const options = this.options
     const exists = existsSync(options.file)
     const saved = readJson(options.file, options.warn)
+    this.generation = readGeneration(this.options.file)
+    this.settings = defaults()
+    this.error = ''
     if (isRecord(saved) && typeof saved['enabled'] === 'boolean' && typeof saved['address'] === 'string'
       && (saved['mode'] === undefined || saved['mode'] === 'local' || saved['mode'] === 'tailscale')
       && (saved['address'] === '' || isPrivateAddress(saved['address'])) && validPort(saved['port']) && validCode(saved['accessCode'])) {
@@ -45,11 +53,13 @@ export class PhoneController {
     return all.length === 1 ? all[0]!.address : ''
   }
   snapshot(): PhoneView {
+    this.load()
     const address = this.address()
     return { ...this.settings, address: this.settings.address || address, networks: this.available(), running: this.gateway !== undefined,
       url: this.gateway?.url ?? (this.settings.mode === 'tailscale' ? '' : address ? `http://${address}:${this.settings.port}/` : ''), revision: this.revision, error: this.error }
   }
   async initialize(): Promise<void> {
+    this.load()
     if (this.settings.enabled) await this.serial(async () => { try { await this.start() } catch { /* 页面展示错误，可修复或关闭。 */ } })
   }
   private serial<T>(work: () => Promise<T>): Promise<T> {
@@ -80,6 +90,7 @@ export class PhoneController {
   }
   action(body: PhoneAction): Promise<PhoneView> {
     return this.serial(async () => {
+      this.load()
       if (body.revision !== this.revision) throw new Error('设置已在另一页面更新，请重试。')
       if (body.action === 'start') await this.start()
       else if (body.action === 'stop') {

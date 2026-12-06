@@ -10,7 +10,7 @@
  */
 
 import { join } from 'node:path'
-import { isRecord, readJson, writeJson, type Warn } from './storage.ts'
+import { isRecord, readGeneration, readJson, writeJson, type Warn } from './storage.ts'
 
 /** 会话主动选了不用角色。和"没有记录"不同：默认角色不能接管它。 */
 export const NO_ROLE = null
@@ -42,15 +42,20 @@ interface BindingFile {
 }
 
 export class SessionBindings {
-  private state: BindingFile
+  private generation = -1
+  private cached?: BindingFile
+  private get state(): BindingFile {
+    if (this.file && this.generation !== readGeneration(this.file)) this.reload()
+    return this.cached ??= this.file === undefined ? { version: 1, sessions: {} } : this.load(this.file)
+  }
   private choiceAdapter: ((sessionId: string, role: RoleChoice, publish: () => void) => void) | undefined
 
   constructor(private readonly file: string | undefined, private readonly warn: Warn, private readonly now = () => new Date()) {
-    this.state = file === undefined ? { version: 1, sessions: {} } : this.load(file)
+
   }
 
   /** 从磁盘重新读取；清理后不保留旧会话绑定。 */
-  reload(): void { this.state = this.file === undefined ? { version: 1, sessions: {} } : this.load(this.file) }
+  reload(): void { this.cached = this.file === undefined ? { version: 1, sessions: {} } : this.load(this.file); this.generation = this.file ? readGeneration(this.file) : 0 }
 
   static at(dir: string, warn: Warn): SessionBindings {
     return new SessionBindings(join(dir, 'sessions.json'), warn)
@@ -136,7 +141,7 @@ export class SessionBindings {
 
   private commit(next: BindingFile): void {
     if (this.file !== undefined) writeJson(this.file, next)
-    this.state = next
+    this.cached = next
   }
 
   private load(file: string): BindingFile {

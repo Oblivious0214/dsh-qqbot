@@ -20,25 +20,37 @@ export interface SegmentAnnotationProps {
 export type Annotate = (component: ComponentType<SegmentAnnotationProps>) => () => void
 
 /** chosen：播放器实际选中的动作名；和写的名称不同（auto 或不在该档动作池）时标为自动选择。 */
-export function describeAction(intent: Intent | null, config?: MotionConfig, chosen?: string): string {
+export function describeAction(intent: Intent | null, config?: MotionConfig, chosen?: string, stage = false): string {
   if (intent === null) return '停止'
   const position = config === undefined ? '' : ` ${intentPosition(intent, config).map(value => Number(value.toFixed(1))).join('–')}`
   const auto = intent.action === AUTO_ACTION || (chosen !== undefined && chosen.toLowerCase() !== intent.action.toLowerCase())
   const action = !auto ? intent.action : chosen === undefined ? '自动选择' : `自动选择 · ${chosen}`
-  return `${RANGE_LABELS[intent.range]}${position} · ${TIER_LABELS[intent.tier]}速 · ${action}`
+  const name = stage ? chosen ?? (auto ? undefined : intent.action) : action
+  return `${RANGE_LABELS[intent.range]}${position} · ${TIER_LABELS[intent.tier]}速${name ? ' · ' + name : ''}`
 }
 
 /** 历史只在本条回复内解析继承。跨回复选择和当时的数值设置未知，绝不借用当前设备状态。 */
-export function historicalAction(stages: readonly SegmentStage[], index: number): string {
-  let intent: Intent | null = null
-  let known = false
+export function historicalStage(stages: readonly SegmentStage[], index: number): { label: string | undefined; intent?: Intent; continued?: boolean } {
+  let current: Intent | null = null
+  let continued = false
+  let invalid: string | undefined
   for (const stage of stages.slice(0, index + 1)) {
-    if (stage.salvaged) return '动作信息不可用'
-    if (stage.motion === undefined) continue
-    try { intent = reduceIntent(intent, stage.motion); known = true } catch { return '动作信息不完整或无效' }
+    if (stage.salvaged) { current = null; invalid = '动作信息不可用'; continue }
+    const previous: Intent | null = current
+    if (stage.motion !== undefined) {
+      try { current = reduceIntent(previous, stage.motion); invalid = undefined }
+      catch { current = null; invalid = '动作信息不完整或无效'; continue }
+    }
+    continued = current !== null && current === previous
   }
-  if (!known) return '无动作'
-  return `${describeAction(intent)}${stages[index]?.motion === undefined ? ' · 沿用' : ''}`
+  if (invalid) return { label: invalid }
+  const label = continued || (current === null && stages[index]?.motion === undefined)
+    ? undefined : describeAction(current, undefined, undefined, true)
+  return { label, continued, ...current && { intent: current } }
+}
+
+export function historicalAction(stages: readonly SegmentStage[], index: number): string | undefined {
+  return historicalStage(stages, index).label
 }
 
 export interface TailPlayback { readonly remainingMs: number; readonly paused: boolean; readonly standby?: boolean }

@@ -1,5 +1,6 @@
 /** 清理仅覆盖本插件的数据目录；凭据与运行状态由各模块登记处理。 */
-import { lstatSync, rmSync } from 'node:fs'
+import { ownerFile } from './data-root-owner.ts'
+import { lstatSync, readdirSync, rmSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
@@ -10,6 +11,7 @@ import { isRecord, readJson, writeJson } from './storage.ts'
 
 interface CleanupHooks {
   cache?(): void
+  aborted?(): void
   prepare?(): void
   credentials?(): Promise<void>
   reload?(): void
@@ -21,16 +23,25 @@ export class Maintenance {
   private disposed = false
   private writes = 0
   private cacheEpoch = randomUUID()
-  private dataEpoch: string
   private readonly marker: string
-  constructor(private readonly home: string, warn: (message: string) => void) {
+  constructor(private readonly home: string, private readonly warn: (message: string) => void) {
     this.marker = join(home, 'qqbot', 'cleanup-state.json')
-    const saved = readJson(this.marker, warn)
-    this.dataEpoch = isRecord(saved) && typeof saved['dataEpoch'] === 'string' ? saved['dataEpoch'] : ''
+  }
+  private get dataEpoch(): string {
+    const saved = readJson(this.marker, this.warn, {
+      valid: value => isRecord(value) && typeof value['dataEpoch'] === 'string' && value['dataEpoch'].length > 0,
+      replacement: () => ({ dataEpoch: randomUUID() }),
+    })
+    return isRecord(saved) && typeof saved['dataEpoch'] === 'string' ? saved['dataEpoch'] : ''
   }
   register(hooks: CleanupHooks): () => void { this.hooks.add(hooks); return () => { this.hooks.delete(hooks) } }
   get active(): boolean { return this.busy }
-  dispose(): void { this.disposed = true }
+  private drained: (() => void) | undefined
+  private checkDrain() { if (!this.writes && !this.busy) this.drained?.() }
+  dispose(): void | Promise<void> {
+    this.disposed = true
+    if (this.writes || this.busy) return new Promise(resolve => { this.drained = resolve })
+  }
   assertAvailable(): void { if (this.busy) throw new Error('正在清理 QQ Bot 数据，请稍后再试。') }
   /** 数据服务与后台结算也使用同一写入门禁；清理不能穿过 await。 */
   async write<T>(body: (guard: () => void) => T | Promise<T>): Promise<T> {
@@ -40,7 +51,7 @@ export class Maintenance {
       this.assertAvailable()
     }
     guard(); this.writes++
-    try { const result = await body(guard); guard(); return result } finally { this.writes-- }
+    try { const result = await body(guard); guard(); return result } finally { this.writes--; this.checkDrain() }
   }
   view(): MaintenanceView { return { cacheEpoch: this.cacheEpoch, dataEpoch: this.dataEpoch } }
 
@@ -48,11 +59,13 @@ export class Maintenance {
   route(handler: (request: Request) => Promise<Response>): (request: Request) => Promise<Response> {
     return async request => {
       if (request.method !== 'POST') return handler(request)
-      if (this.busy) return Response.json({ message: '正在清理 QQ Bot 数据，请稍后再试。' }, { status: 409 })
+      if (this.disposed || this.busy) return Response.json({ message: '正在清理 QQ Bot 数据，请稍后再试。' }, { status: 409 })
       const epoch = request.headers.get('x-qqbot-data-epoch')
-      if (epoch !== null && epoch !== this.dataEpoch) return Response.json({ message: 'QQ Bot 数据已清理，请重新打开设置后再操作。' }, { status: 409 })
+      let current: string
+      try { current = this.dataEpoch } catch (error) { return Response.json({ message: String(error) }, { status: 409 }) }
+      if ((epoch ?? '') !== current) return Response.json({ message: 'QQ Bot 数据已清理，请重新打开设置后再操作。' }, { status: 409 })
       this.writes++
-      try { return await handler(request) } finally { this.writes-- }
+      try { return await handler(request) } finally { this.writes--; this.checkDrain() }
     }
   }
 
@@ -66,31 +79,43 @@ export class Maintenance {
       try { if (lstatSync(target).isSymbolicLink()) throw new Error('数据目录是联接，无法清理。') }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
     }
+    void this.dataEpoch
     this.busy = true
+    let prepared = false
     let deleting = false
     try {
       if (kind === 'all') {
+        prepared = true
         for (const hooks of this.hooks) hooks.prepare?.()
         for (const hooks of this.hooks) await hooks.credentials?.()
         if (this.disposed) throw new Error('QQ Bot 已停用，清理操作已取消。')
         deleting = true
-        for (const target of targets) rmSync(target, { recursive: true, force: true })
+        for (const target of targets) {
+          if (target !== targets[0]) { rmSync(target, { recursive: true, force: true }); continue }
+          const current = lstatSync(target, { throwIfNoEntry: false })
+          if (!current) continue
+          if (current.isSymbolicLink()) throw new Error('数据目录是联接，无法清理。')
+          for (const name of readdirSync(target)) {
+            if (!ownerFile(name)) rmSync(join(target, name), { recursive: true, force: true })
+          }
+        }
       }
       for (const hooks of this.hooks) hooks.cache?.()
       this.cacheEpoch = randomUUID()
     } finally {
       try {
+        if (prepared && !deleting) for (const hooks of this.hooks) hooks.aborted?.()
         if (deleting) {
           // 删除失败也撤销旧内存副本，避免下一次保存复活已删除的资料。
-          this.dataEpoch = randomUUID()
+          const nextEpoch = randomUUID()
           let failure: unknown
-          try { writeJson(this.marker, { dataEpoch: this.dataEpoch }) } catch (error) { failure = error }
+          try { writeJson(this.marker, { dataEpoch: nextEpoch }) } catch (error) { failure = error }
           for (const hooks of this.hooks) {
             try { hooks.reload?.() } catch (error) { failure ??= error }
           }
           if (failure !== undefined) throw failure
         }
-      } finally { this.busy = false }
+      } finally { this.busy = false; this.checkDrain() }
     }
     return this.view()
   }

@@ -21,7 +21,9 @@ export declare class SessionBindings {
     private readonly file;
     private readonly warn;
     private readonly now;
-    private state;
+    private generation;
+    private cached?;
+    private get state();
     private choiceAdapter;
     constructor(file: string | undefined, warn: Warn, now?: () => Date);
     /** 从磁盘重新读取；清理后不保留旧会话绑定。 */

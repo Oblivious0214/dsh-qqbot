@@ -88,7 +88,8 @@ describe('memory store', () => {
     expect(store.commitConsolidation('alice', 1, 's1', 12, undefined)).toBe(true)
     expect(store.text('alice')).toBe(MEMORY)
     expect(store.revision('alice')).toBe(1)
-    expect(store.consolidatedTurn('alice', 's1')).toBe(12)
+    expect(store.consolidatedTurn('alice', 's1')).toBeUndefined()
+    expect(store.consolidatedTurn('alice', 's1', true)).toBe(12)
   })
 
   it('treats a hand-broken file as no memory and warns', () => {
@@ -281,6 +282,20 @@ function liveSession(id: string, turn: { value: number }, reply: () => Promise<s
 }
 
 describe('memory coordinator', () => {
+  it('contains synchronous admission failures and captures on the calling stack', async () => {
+    const content = data()
+    content.bindings.setDefaultRole('alice')
+    const coordinator = new MemoryCoordinator(content, () => {})
+    const live = liveSession('s', { value: 12 }, async () => MEMORY)
+    for (const key of ['latestTurn', 'capture'] as const) {
+      coordinator.register({ ...live, [key]: () => { throw Error(key) } })
+      expect(await coordinator.consolidate('s')).toMatchObject({ kind: 'failed', error: expect.stringContaining(key) })
+    }
+    coordinator.register(live)
+    const recovered = coordinator.consolidate('s')
+    expect(live.captures()).toBe(1)
+    expect(await recovered).toMatchObject({ kind: 'done' })
+  })
   it('does not consolidate the old role conversation into a newly selected role before its next reply', async () => {
     const content = data()
     content.bindings.set('s1', 'alice')
@@ -298,6 +313,19 @@ describe('memory coordinator', () => {
     expect(await coordinator.consolidate('s1', true)).toMatchObject({ kind: 'done' })
     expect(requests).toBe(1)
     expect(content.memories.text('bob')).toBe(MEMORY)
+  })
+  it('remembers rejected automatic attempts across restart and permits manual retry', async () => {
+    const dir = temp()
+    const first = data(dir)
+    first.bindings.setDefaultRole('alice')
+    const before = new MemoryCoordinator(first, () => {})
+    before.register(liveSession('s', { value: 12 }, async () => undefined))
+    expect((await before.consolidate('s')).kind).toBe('rejected')
+    const after = new MemoryCoordinator(data(dir), () => {})
+    after.register(liveSession('s', { value: 12 }, async () => MEMORY))
+    expect((await after.consolidate('s')).kind).toBe('skipped')
+    expect((await after.consolidate('s', true)).kind).toBe('done')
+    expect(data(dir).memories.consolidatedTurn('alice', 's')).toBe(12)
   })
   it('waits for enough new turns, then consolidates and records progress', async () => {
     const content = data()

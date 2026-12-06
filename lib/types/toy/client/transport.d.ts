@@ -6,6 +6,7 @@ import { type HardwareLimits } from '../core/config.ts';
 import type { MotionProfile } from '../core/motion.ts';
 export type TransportPhase = 'disconnected' | 'connecting' | 'waiting' | 'ready';
 export interface TransportState {
+    readonly targetGeneration?: number;
     readonly phase: TransportPhase;
     /** 给用户看的连接进度或故障说明；就绪时可为空。 */
     readonly message: string;
@@ -25,13 +26,14 @@ export interface MoveResult {
     readonly remainingMs: number;
 }
 export interface Transport {
+    readonly requiresStopAck?: boolean;
     readonly kind: 'buttplug' | 'bluetooth';
     readonly state: TransportState;
     /** 传输方式对速度的量化，交给 motionPackets。 */
     readonly profile: MotionProfile;
     subscribe(listener: (state: TransportState) => void): () => void;
     connect(address?: string): Promise<TransportState>;
-    move(position: number, durationMs: number, limits: MoveLimits): Promise<MoveResult>;
+    move(position: number, durationMs: number, limits: MoveLimits, permitted?: () => boolean): Promise<MoveResult>;
     /** 停止。Buttplug 发 StopDeviceCmd；蓝牙只取消还没发出的包，已发出的那一包会走完。 */
     stop(): Promise<void>;
     disconnect(): void;
@@ -43,4 +45,8 @@ export declare class Listeners<T> {
     private readonly set;
     add(listener: (value: T) => void, current: T): () => void;
     emit(value: T): void;
+}
+export declare class StopTimeout extends Error {
+    readonly timeoutMs: number;
+    constructor(timeoutMs: number);
 }

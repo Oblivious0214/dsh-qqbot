@@ -46,7 +46,9 @@ export interface SegmentHooks {
    * stages 是目前已经生成出来的段落（流式时可能还有后续），至少包含第 index 段。
    * 多个插件都返回数字时取第一个。结果限制在 0 到 120000。
    */
-  durations?(session: string, reply: string, stages: readonly SegmentStage[], index: number): number | undefined
+  durations?(session: string, reply: string, stages: readonly SegmentStage[], index: number): number | ((typingMs: number) => number) | undefined
+  started?(session: string, reply: string): void
+  adjusted?(session: string, reply: string, index: number, remainingMs: number): void
   /**
    * 第 index 段刚显示。holdMs 是到下一段预定的间隔；回复已经完整且这是最后一段时为 undefined。
    * 流式时下一段可能晚于 holdMs 才出现，那时会再收到一次 revealed。
@@ -62,7 +64,7 @@ export interface ClockTimers {
   clear(handle: unknown): void
 }
 
-export const realTimers: ClockTimers = {
+const realTimers: ClockTimers = {
   now: () => performance.now(),
   set: (callback, ms) => setTimeout(callback, ms),
   clear: (handle) => { clearTimeout(handle as ReturnType<typeof setTimeout>) },
@@ -85,6 +87,7 @@ interface Row {
   /** 当前段显示的时间；打字计时从这里起算。 */
   shownAt: number
   /** 打字计时在等下一段生成出来才能算出 due。 */
+  transform?: ((typingMs: number) => number) | undefined
   awaiting: boolean
   /** 等待中的是打字节奏，不是外部插件给的停留。 */
   typing: boolean
@@ -95,7 +98,7 @@ interface Row {
   reason?: SegmentEndReason
 }
 
-export interface ReplyClockOptions {
+interface ReplyClockOptions {
   /** 外部插件没给停留时间时，按下一段的文字算出的打字间隔。 */
   readonly delay: (next: string) => number
   /** 显示的段数变了。 */
@@ -139,7 +142,7 @@ export class ReplyClock {
       row = { session, reply, passive: !live, stages, complete, shown: 0, due: now, left: undefined, shownAt: now, awaiting: false, typing: false, elapsed: undefined, timer: undefined, ended: !live }
       this.rows.set(key, row)
       this.trim()
-      if (live) this.kick(row)
+      if (live) { this.emit(h => h.started?.(session, reply)); this.kick(row) }
       return
     }
     if (row.passive) { row.stages = stages; return }
@@ -212,6 +215,10 @@ export class ReplyClock {
     }
   }
 
+  received(session: string): ReadonlyMap<string, number> {
+    return new Map(Array.from(this.active(session), row => [row.reply, row.stages.length]))
+  }
+
   paused(session: string): boolean {
     return this.pauses.has(session)
   }
@@ -232,7 +239,9 @@ export class ReplyClock {
     if (row.ended || row.timer !== undefined || this.paused(row.session) || row.shown >= row.stages.length) return
     if (row.awaiting) {
       row.awaiting = false
-      row.due = row.shownAt + this.typingHold(row.stages[row.shown]!.text)
+      const typingMs = this.typingHold(row.stages[row.shown]!.text)
+      row.due = row.shownAt + (row.transform?.(typingMs) ?? typingMs)
+      if (row.transform) this.emit(h => h.adjusted?.(row.session, row.reply, row.shown - 1, Math.max(0, row.due - this.timers.now())))
     }
     row.timer = this.timers.set(() => { this.advance(row) }, Math.max(0, row.due - this.timers.now()))
   }
@@ -247,9 +256,11 @@ export class ReplyClock {
     const next = row.stages[index + 1]
     row.shownAt = now
     row.typing = external === undefined
-    row.awaiting = external === undefined && next === undefined && !row.complete
+    row.transform = typeof external === 'function' ? external : undefined
+    row.awaiting = typeof external !== 'number' && next === undefined && !row.complete
     // 下一段还没生成时先按这一段估一个间隔交给外部插件（设备看门狗用），真正的出现时间等下一段到了再算。
-    const hold = external ?? this.typingHold(next?.text ?? stage.text)
+    const typingMs = typeof external === 'number' ? 0 : this.typingHold(next?.text ?? stage.text)
+    const hold = typeof external === 'function' ? external(typingMs) : external ?? typingMs
     row.due = now + hold
     const last = row.complete && row.shown === row.stages.length
     this.options.onChange()
@@ -268,11 +279,15 @@ export class ReplyClock {
   }
 
   /** 外部插件给的停留时间；都没给时为 undefined。 */
-  private external(row: Row, index: number): number | undefined {
+  private external(row: Row, index: number): ReturnType<NonNullable<SegmentHooks['durations']>> {
     for (const hooks of this.hooks) {
       if (hooks.durations === undefined) continue
       try {
         const result = hooks.durations(row.session, row.reply, row.stages, index)
+        if (typeof result === 'function') return typingMs => {
+          try { return clampHold(result(typingMs)) }
+          catch (error) { this.options.onError(error); return typingMs }
+        }
         if (typeof result === 'number' && Number.isFinite(result)) return clampHold(result)
       } catch (error) {
         this.options.onError(error)

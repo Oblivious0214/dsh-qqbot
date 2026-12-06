@@ -11,7 +11,7 @@ import { LAST_STAGE_STOP_MS } from '../../src/toy/core/safety.ts'
 const limits = { minPosition: 0, maxPosition: 100, maxSpeed: 500 }
 
 /** 假的 Buttplug 服务端：自动回答握手，记录其余消息。 */
-function mockServer(options: { ping?: number; devices?: unknown[]; version?: number } = {}) {
+function mockServer(options: { holdStop?: boolean; ping?: number; devices?: unknown[]; version?: number } = {}) {
   const sent: Record<string, Record<string, unknown>>[] = []
   const listeners = new Map<string, ((event: { data?: unknown }) => void)[]>()
   const emit = (type: string, data?: unknown) => { for (const listener of listeners.get(type) ?? []) listener({ data }) }
@@ -24,6 +24,7 @@ function mockServer(options: { ping?: number; devices?: unknown[]; version?: num
       sent.push(message!)
       const [type, body] = Object.entries(message!)[0]!
       if (type === 'RequestServerInfo') reply({ ServerInfo: { Id: body['Id'], MessageVersion: options.version ?? 3, MaxPingTime: options.ping ?? 0 } })
+      if (type === 'StopDeviceCmd' && !options.holdStop) reply({ Ok: { Id: body['Id'] } })
       if (type === 'RequestDeviceList') {
         reply({ DeviceList: { Id: body['Id'], Devices: options.devices ?? [stroker(0)] } })
       }
@@ -104,31 +105,49 @@ describe('buttplug', () => {
     player.dispose()
   })
 
-  it('reports stop-command rejection without claiming a confirmed stop', async () => {
-    const server = mockServer()
+  it('waits for the matching stop response and fences motion on rejection', async () => {
+    const server = mockServer({ holdStop: true })
     const connection = new ButtplugConnection({ createSocket: () => server.socket })
     await connection.connect()
-    await connection.stop()
-    const id = server.commands().at(-1)!['StopDeviceCmd']!['Id']
-    server.emit('message', JSON.stringify([{ Error: { Id: id, ErrorCode: 4, ErrorMessage: 'secret' } }]))
-    expect(connection.state.error).toContain('拒绝了停止指令（错误码 4）')
+    const first = connection.stop(), duplicate = connection.stop()
+    const id = server.commands()[0]!['StopDeviceCmd']!['Id'] as number
+    expect(server.commands()).toHaveLength(1)
+    server.emit('message', JSON.stringify([{ Ok: { Id: id + 1 } }]))
+    await expect(connection.move(50, 1000, limits)).rejects.toThrow('等待回执')
+    server.emit('message', JSON.stringify([{ Ok: { Id: id } }]))
+    await Promise.all([first, duplicate])
+    await connection.move(50, 1000, limits)
+    const failed = connection.stop()
+    const latest = server.commands().at(-1)!['StopDeviceCmd']!['Id']
+    server.emit('message', JSON.stringify([{ Error: { Id: latest, ErrorCode: 4, ErrorMessage: 'secret' } }]))
+    await expect(failed).rejects.toThrow('错误码 4')
     expect(connection.state.error).toContain('无法确认设备已停止')
     expect(connection.state.error).not.toContain('secret')
+    await expect(connection.move(50, 1000, limits)).rejects.toThrow()
   })
 
-  it('keeps the last position when unrelated device announcements arrive', async () => {
-    let now = 0
-    const server = mockServer()
-    const connection = new ButtplugConnection({ createSocket: () => server.socket, now: () => now })
+  it('times out with zero queued motion and ignores a late Ok on a retired socket', async () => {
+    const old = mockServer({ holdStop: true }), next = mockServer({ holdStop: true })
+    let server = old
+    const connection = new ButtplugConnection({ createSocket: () => server.socket, timeoutMs: 35 })
     await connection.connect()
-    await connection.move(50, 500, { ...limits, maxSpeed: 100 })
-    now = 500
-    server.emit('message', JSON.stringify([{ DeviceAdded: { Id: 0, DeviceIndex: 8, DeviceMessages: {} } }]))
-    await expect(connection.move(60, 100, { ...limits, maxSpeed: 100 })).resolves.toEqual({ remainingMs: 100 })
-    now = 600
-    server.emit('message', JSON.stringify([{ DeviceRemoved: { Id: 0, DeviceIndex: 8 } }]))
-    await expect(connection.move(50, 100, { ...limits, maxSpeed: 100 })).resolves.toEqual({ remainingMs: 100 })
+    const player = new MotionPlayer(connection)
+    player.configure(defaultMotion())
+    player.configureLibrary(defaultActionLibrary())
+    player.pause()
+    player.reveal({ range: 'full', tier: 'low', action: '稳定节奏' }, 2000)
+    player.resume()
+    await vi.waitFor(() => expect(connection.state.phase).toBe('disconnected'))
+    expect(old.commands().some(command => 'LinearCmd' in command)).toBe(false)
+    server = next
+    await connection.connect()
+    const stop = connection.stop()
+    old.emit('message', JSON.stringify([{ Ok: { Id: old.commands()[0]!['StopDeviceCmd']!['Id'] } }]))
+    await expect(connection.move(50, 1000, limits)).rejects.toThrow('等待回执')
+    next.emit('message', JSON.stringify([{ Ok: { Id: next.commands()[0]!['StopDeviceCmd']!['Id'] } }]))
+    await stop
     connection.disconnect()
+    player.dispose()
   })
 
   it('stops the old target before losing unique device selection', async () => {
@@ -141,11 +160,6 @@ describe('buttplug', () => {
     expect(server.commands().at(-1)).toMatchObject({ StopDeviceCmd: { DeviceIndex: 0 } })
     await expect(connection.move(50, 1000, limits)).rejects.toThrow()
     connection.disconnect()
-  })
-
-  it('normalizes addresses', () => {
-    expect(normalizeAddress(' 127.0.0.1:12345 ')).toBe('ws://127.0.0.1:12345')
-    for (const bad of ['', 'http://x', 'ws://u:p@x']) expect(() => normalizeAddress(bad)).toThrow()
   })
 
   it('handshakes, picks the single position axis and sends LinearCmd / StopDeviceCmd', async () => {
@@ -279,8 +293,10 @@ describe('bluetooth', () => {
     const connection = new BluetoothConnection({ bluetooth: () => ble.api, availability: () => '', timeoutMs: 100, now: () => now })
     await connection.connect()
     await expect(connection.move(10, 1000, { ...limits, minPosition: 20, maxPosition: 80 })).rejects.toThrow('允许行程')
+    await expect(connection.move(19, 1000, limits)).rejects.toThrow('允许行程')
+    expect(ble.writes).toHaveLength(1)
     const first = await connection.move(50, 1000, limits)
-    // 未知位置按绝对全程最坏距离 50；机内行程报告不参与控制范围换算。
+    // 起点未知，按绝对全程最坏距离 50 限速。
     expect(ble.writes.at(-1)).toEqual([1, 50, 25])
     expect(first.remainingMs).toBe(1000)
     // 上一包还在走：下一包排队等待；停止作废它，不发停止包。
@@ -294,6 +310,12 @@ describe('bluetooth', () => {
     now = 1000
     await connection.move(60, 1000, limits)
     expect(ble.writes.at(-1)).toEqual([1, 60, 5])
+    now = 2000
+    await connection.move(80, 1, limits)
+    expect(ble.writes.at(-1)).toEqual([1, 80, 87])
+    now = 3000
+    await connection.move(20, 1, { ...limits, maxSpeed: 60 })
+    expect(ble.writes.at(-1)).toEqual([1, 20, 27])
     connection.disconnect()
   })
 

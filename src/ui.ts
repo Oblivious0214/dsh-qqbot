@@ -16,7 +16,7 @@ import { presetForAgent } from './agent-preset.ts'
 import type { QqbotData } from './content.ts'
 import type {} from './index.ts'
 import { ROLE_ID_PATTERN } from './roles.ts'
-import { isRecord, readJson, renameWithRetry, writeJson, type Warn } from './storage.ts'
+import { isRecord, readGeneration, readJson, renameWithRetry, writeJson, type Warn } from './storage.ts'
 import { TYPING_SPEEDS } from './pacing.ts'
 import {
   BACKGROUND_FITS, DEFAULT_UI_SETTINGS, IMAGE_BYTE_LIMIT, IMAGE_PATH, PALETTES, UI_LIMITS, UI_PATH,
@@ -62,6 +62,7 @@ export function validateUiSettings(value: unknown): UiSettings {
     hideCommands: bool(value['hideCommands'] ?? value['immersive'] ?? true, '隐藏成功命令'),
     hideStats: bool(value['hideStats'] ?? value['immersive'] ?? true, '隐藏回合统计'),
     hideThinking: bool(value['hideThinking'] ?? DEFAULT_UI_SETTINGS.hideThinking, '隐藏思考过程'),
+    hideImagePromptCopy: bool(value['hideImagePromptCopy'] ?? DEFAULT_UI_SETTINGS.hideImagePromptCopy, '隐藏图片提示词按钮'),
     backgroundEnabled: value['backgroundEnabled'] === undefined ? true : bool(value['backgroundEnabled'], '自定义背景'),
     backgroundFit: oneOf(value['backgroundFit'], '背景显示方式', BACKGROUND_FITS),
   }
@@ -145,16 +146,23 @@ export class UiStore {
 
   clearCache(): void { this.settingsCache = undefined }
 
+  private generation = -1
   private get file(): string { return join(this.dir, 'ui.json') }
   private get imageDir(): string { return join(this.dir, 'images') }
   private get avatarDir(): string { return join(this.imageDir, 'avatars') }
 
   get settings(): UiSettings {
-    this.settingsCache ??= looseSettings(readJson(this.file, this.warn))
+    if (this.generation !== readGeneration(this.file)) this.settingsCache = undefined
+    this.settingsCache ??= looseSettings(readJson(this.file, this.warn, {
+      valid: isRecord,
+      replacement: () => ({ ...DEFAULT_UI_SETTINGS, avatars: false, backgroundEnabled: false }),
+    }))
+    this.generation = readGeneration(this.file)
     return this.settingsCache
   }
 
   saveSettings(value: unknown): void {
+    void this.settings
     const settings = validateUiSettings(value)
     writeJson(this.file, { version: 1, ...settings })
     this.settingsCache = settings

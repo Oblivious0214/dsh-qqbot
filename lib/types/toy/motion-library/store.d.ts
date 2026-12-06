@@ -16,6 +16,8 @@ export declare class ActionLibraryStore {
     /** 全部清理由宿主先删除 toy 数据域，再重新写入内置库。 */
     reset(): void;
     save(value: unknown): ActionLibrary;
+    /** 宿主内部使用；next 须来自当前请求的 parseActionLibrary。 */
+    saveParsed(next: ActionLibrary): ActionLibrary;
     private readIndex;
     private decode;
     private recover;

@@ -298,7 +298,7 @@ export function VoicePage({ voice, roles, onDirty, onBusy, guard, onOpenRole, on
   const engine = selection?.id === undefined ? undefined : voice.engine(selection.id)
   const entry = selection?.id === undefined ? undefined : voice.voice(selection.id)
   const formProps = { voice, action, onDirty: setFormDirty, onCancel: () => { go() } }
-  if (selection !== undefined) return <div className="qv-page">
+  if (selection !== undefined) return <div className="qv-page ql-settings-scroll">
     <div className="qv-form-head"><Button size="sm" variant="outline" disabled={action.busy} onClick={() => { go() }}>‹ 返回语音</Button>
       <h3>{selection.kind === 'engine' ? engine?.name ?? '添加语音服务' : entry?.name ?? '添加音色'}</h3></div>
     <div className="qv-editor">
@@ -326,12 +326,14 @@ export function VoicePage({ voice, roles, onDirty, onBusy, guard, onOpenRole, on
     {usedVoices.length > 0 ? `${usedVoices.map(v => v.name).join('、')}正在使用这个服务，请先删除或更换这些音色的服务。`
       : removing.kind === 'engine' ? '会同时移除这个服务保存的密钥。' : usedRoles.length > 0 ? `${usedRoles.map(r => r.name).join('、')}将改为显示文字。` : '这个音色将从列表移除。'}
   </ActionDialog>
-  return <div className="qv-page">
-    <div className="qv-heading"><h3>语音</h3><VoiceHelp voice={voice} onBusy={setHelpBusy} disabled={action.busy || assignBusy || voice.settingsSaving || voice.settingsDirty} /></div>
-    <div className="qq-settings-row"><SwitchRow label="启用语音" checked={voice.draftSettings.enabled} disabled={action.busy} onChange={enabled => {
-      if (!enabled) { setPreview(undefined); setRemoving(undefined); setAssigning(undefined) }
-      void voice.saveSettings({ enabled })
-    }} /></div>
+  return <div className="qv-page ql-settings-scroll">
+    <div className="qq-settings-row">
+      <SwitchRow label="启用语音" checked={voice.draftSettings.enabled} disabled={action.busy} onChange={enabled => {
+        if (!enabled) { setPreview(undefined); setRemoving(undefined); setAssigning(undefined) }
+        void voice.saveSettings({ enabled })
+      }} />
+      <VoiceHelp voice={voice} onBusy={setHelpBusy} disabled={action.busy || assignBusy || voice.settingsSaving || voice.settingsDirty} />
+    </div>
     {removing === undefined && action.error !== undefined && <ActionDialog title="语音设置未保存" cancelLabel="知道了" onCancel={action.clearError}>
       {action.error}
     </ActionDialog>}

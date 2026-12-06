@@ -3,7 +3,7 @@
  * 写法和 dsh-qqbot 的 storage.ts 相同：同步 I/O，先写临时文件再改名。
  */
 
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -24,18 +24,23 @@ export type Warn = (message: string) => void
 export function readJson(file: string, warn: Warn): unknown {
   let text: string
   try {
-    text = readFileSync(file, 'utf8')
+    text = retryBusy(() => readFileSync(file, 'utf8'))
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') warn(`toy-buttplug: 读不了 ${file}：${String(error)}`)
-    return undefined
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    throw error
   }
   try {
     return JSON.parse(text.replace(/^\uFEFF/, ''))
   } catch {
-    warn(`toy-buttplug: ${file} 不是有效的 JSON，已改名为 ${file}.corrupt`)
-    try { renameSync(file, `${file}.corrupt`) } catch { /* 下次写入会覆盖它 */ }
+    quarantine(file, warn)
     return undefined
   }
+}
+
+export function quarantine(file: string, warn: Warn): void {
+  const backup = existsSync(`${file}.corrupt`) ? `${file}.corrupt-${randomUUID()}` : `${file}.corrupt`
+  retryBusy(() => renameSync(file, backup))
+  warn(`toy-buttplug: ${file} -> ${backup}`)
 }
 
 export function writeJson(file: string, value: unknown): void {
@@ -43,7 +48,7 @@ export function writeJson(file: string, value: unknown): void {
   const temporary = `${file}.${randomUUID()}.tmp`
   try {
     writeFileSync(temporary, `${JSON.stringify(value, undefined, 2)}\n`, 'utf8')
-    renameWithRetry(temporary, file)
+    retryBusy(() => renameSync(temporary, file))
   } catch (error) {
     rmSync(temporary, { force: true })
     throw error
@@ -51,14 +56,13 @@ export function writeJson(file: string, value: unknown): void {
 }
 
 /** Windows 上目标文件被短暂占用时 rename 会报 EPERM/EACCES/EBUSY，稍等重试。 */
-function renameWithRetry(from: string, to: string): void {
+function retryBusy<T>(operation: () => T): T {
   for (let attempt = 0; ; attempt++) {
     try {
-      renameSync(from, to)
-      return
+      return operation()
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code
-      if (attempt >= 4 || (code !== 'EPERM' && code !== 'EACCES' && code !== 'EBUSY')) throw error
+      if (attempt >= 3 || (code !== 'EPERM' && code !== 'EACCES' && code !== 'EBUSY')) throw error
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 * (attempt + 1))
     }
   }

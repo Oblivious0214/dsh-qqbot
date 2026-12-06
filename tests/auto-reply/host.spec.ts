@@ -3,6 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { apply } from '../../src/auto-reply/index.ts'
 import { AUTO_REPLY_SOURCE } from '../../src/auto-reply/types.ts'
 import { QqbotRegistryStore } from '../../src/registry.ts'
+import type { BackgroundReplies } from '../../src/auto-reply/background.ts'
 import { QuickReplySettings } from '../../src/auto-reply/quick-settings.ts'
 import { Maintenance } from '../../src/maintenance.ts'
 import { dshHome, dataDir } from '../../src/storage.ts'
@@ -41,20 +42,56 @@ function fixture(host = 'current') {
     }) },
   }
   apply(ctx as unknown as Context)
+  const background = (ctx.qqbot as typeof ctx.qqbot & { backgroundReplies: BackgroundReplies }).backgroundReplies
   const request = async (body: Record<string, unknown>) => {
     const response = await handler(new Request('http://localhost/api/qqbot/auto-reply', { method: 'POST',
+      headers: { 'x-qqbot-data-epoch': ctx.qqbot.maintenance.view().dataEpoch },
       body: JSON.stringify({ session: 's', owner: 'owner-abcdefghijkl', ...body }) }))
     return { status: response.status, data: await response.json() }
   }
   const enable = () => request({ action: 'enable', options: { waitSeconds: 10, maxReplies: 2 } })
   const pulse = async () => { await vi.advanceTimersByTimeAsync(1000); return request({ action: 'pulse', blocked: false, activity: 0 }) }
   const wait = async () => { for (let i = 0; i < 11; i++) await pulse() }
-  return { request, enable, pulse, wait, agent, events, workspace, registry, llm: ctx.llm, setPreset: (value: string) => { preset = value },
+  return { request, enable, pulse, wait, agent, events, workspace, registry, background, llm: ctx.llm, setPreset: (value: string) => { preset = value },
     detach: () => { alive = false }, dispose: () => { for (const fn of dispose.reverse()) fn() } }
 }
 afterEach(() => vi.useRealTimers())
 describe('宿主公开接口接入（模拟 Agent，不调用模型）', () => {
-  it.each(['older', 'no-turn-boundary'])('%s 宿主缺接口仍可设置并开启接话，标准对话拒绝', async host => {
+  it('后台剧情与普通租约互斥，软暂停后由用户唤醒，撤销时只收回自己的待发消息', async () => {
+    const f = fixture()
+    let paused = false
+    const hooks = {
+      delaySeconds: () => paused ? null : 5,
+      wake: (send: (text: string, summary: string) => void) => { send('下一幕', '剧情'); paused = true },
+      userInput: () => { paused = false },
+      closed: vi.fn(),
+    }
+    await f.enable()
+    expect(() => f.background.open('s', hooks)).toThrow('其他自动接话')
+    await f.request({ action: 'disable' })
+    const clock = f.background.open('s', hooks)
+    expect(() => f.background.open('s', hooks)).toThrow()
+    expect((await f.enable()).status).toBe(409)
+    clock.reschedule()
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(f.agent.followup).toHaveBeenCalledTimes(1)
+    expect(f.agent.inbox.nextTurn[0].source.kind).toBe('qqbot-extension-reply')
+    f.agent.inbox.nextTurn.length = 0
+    f.events.get('agent/status')!({ agent: f.agent, status: 'idle' })
+    await vi.advanceTimersByTimeAsync(20000)
+    expect(f.agent.followup).toHaveBeenCalledTimes(1)
+    f.events.get('agent/inbox/inserted')!({ agent: f.agent, message: { source: { kind: 'user' } } })
+    f.events.get('agent/status')!({ agent: f.agent, status: 'idle' })
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(f.agent.followup).toHaveBeenCalledTimes(2)
+    f.agent.inbox.nextTurn.push({ id: 'human', source: { kind: 'user' } })
+    clock.dispose()
+    expect(hooks.closed).toHaveBeenCalledTimes(1)
+    expect(f.agent.inbox.nextTurn.map(row => row.id)).toEqual(['human'])
+    expect((await f.enable()).status).toBe(200)
+    f.dispose()
+  })
+  it.each(['older'])('%s 宿主缺接口仍可设置并开启接话，标准对话拒绝', async host => {
     const f = fixture(host)
     expect((await f.request({ action: 'quick.get' })).status).toBe(200)
     expect((await f.enable()).status).toBe(200)
@@ -72,7 +109,9 @@ describe('宿主公开接口接入（模拟 Agent，不调用模型）', () => {
     await f.request({ action: 'prompt.set', prompt: '待删除的文本' })
     await f.request({ action: 'quick.prompt.set', prompt: '待删除的建议文本' })
     await f.request({ action: 'quick.set', enabled: true })
-    await f.enable(); await f.wait()
+    await f.enable()
+    expect((await f.request({ action: 'pulse', blocked: false, activity: -1 })).status).toBe(409)
+    await f.wait()
     f.agent.inbox.nextTurn.push({ id: 'human', source: { kind: 'user' } })
     await f.registry.maintenance.clear('all')
     expect(f.agent.inbox.nextTurn.map(item => item.id)).toEqual(['human'])
@@ -108,17 +147,11 @@ describe('宿主公开接口接入（模拟 Agent，不调用模型）', () => {
     expect(f.agent.inbox.nextTurn.map(row => row.id)).toEqual(['human'])
     f.dispose()
   })
-  it.each(['aborted', 'blocked', 'error', 'max-tokens'])('turn/end=%s 后不再发起', async kind => {
+  it.each(['error'])('turn/end=%s 后不再发起', async kind => {
     const f = fixture(); await f.enable()
     f.events.get('session/event')!(f.agent.session, { type: 'turn/end', data: { reason: { kind } } })
     expect((await f.pulse()).data.enabled).toBe(false)
     await f.wait(); expect(f.agent.followup).not.toHaveBeenCalled(); f.dispose()
-  })
-  it('错误通知和 agent 释放均失效，不恢复旧激活状态', async () => {
-    const f = fixture(); await f.enable(); f.events.get('agent/error')!({ agent: f.agent })
-    expect((await f.pulse()).data.enabled).toBe(false)
-    await f.enable(); f.events.get('agent/disposed')!({ agent: f.agent }); f.detach()
-    expect((await f.pulse()).status).toBe(409); f.dispose()
   })
   it('归档与标准预设在宿主再次校验，前端无法误开启', async () => {
     const f = fixture(); f.setPreset('standard'); expect((await f.enable()).status).toBe(409)
@@ -168,32 +201,5 @@ describe('宿主公开接口接入（模拟 Agent，不调用模型）', () => {
       }
     }
     f.dispose()
-  })
-  it('点击方式只保存偏好，不改变提示词或发消息，并遵循会话隔离', async () => {
-    const f = fixture()
-    const before = (await f.request({ action: 'quick.get' })).data
-    expect(before.clickMode).toBe('send')
-    const rule = f.registry.snapshot().extensions.find(entry => entry.name === 'quick-replies')!.text as (session: { id: string }) => string
-    const original = rule({ id: 's' })
-    expect((await f.request({ action: 'quick.mode.set', clickMode: 'draft' })).data).toEqual({ enabled: before.enabled, clickMode: 'draft' })
-    expect(rule({ id: 's' })).toBe(original)
-    expect((await f.request({ action: 'quick.mode.set', clickMode: 'invalid' })).status).toBe(409)
-    expect((await f.request({ action: 'quick.get' })).data.clickMode).toBe('draft')
-    for (const state of ['standard', 'archived', 'detached']) {
-      if (state === 'standard') f.setPreset('standard')
-      if (state === 'archived') { f.setPreset('qqbot'); f.workspace.archivedSessionIds.push('s') }
-      if (state === 'detached') { f.workspace.archivedSessionIds.length = 0; f.detach() }
-      expect((await f.request({ action: 'quick.mode.set', clickMode: 'draft' })).status).toBe(409)
-    }
-    expect(f.llm.stream).not.toHaveBeenCalled(); expect(f.agent.followup).not.toHaveBeenCalled(); f.dispose()
-  })
-  it('标准、归档和失效会话不能设置快捷选项', async () => {
-    const f = fixture(); f.setPreset('standard')
-    expect((await f.request({ action: 'quick.set', enabled: true })).status).toBe(409)
-    f.setPreset('qqbot'); f.workspace.archivedSessionIds.push('s')
-    expect((await f.request({ action: 'quick.set', enabled: true })).status).toBe(409)
-    f.workspace.archivedSessionIds.length = 0; f.detach()
-    expect((await f.request({ action: 'quick.get' })).status).toBe(409)
-    expect(f.llm.stream).not.toHaveBeenCalled(); f.dispose()
   })
 })

@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { QqbotData } from '../content.ts';
 import type { Maintenance } from '../maintenance.ts';
 import { RoleDataTransactions } from '../role-transactions.ts';
+import { TransactionDomain } from '../data-transactions.ts';
 import { HostHistoryView } from './host-history.ts';
 import { RoleDynamicsService, type Operation, type Snapshot, type SourceHandle } from './service.ts';
 import { FileJournalStore } from './store.ts';
@@ -22,11 +23,11 @@ export declare class DynamicsHost {
     private readonly cleanups;
     private disposed;
     private generation;
-    constructor(ctx: Context, root: string, data: QqbotData, maintenance: Maintenance);
+    constructor(ctx: Context, root: string, data: QqbotData, maintenance: Maintenance, selections: TransactionDomain);
     private assertGeneration;
     private renew;
     onInvalidate(reset: () => void): () => void;
-    private prepareRole;
+    prepareRole(id: string): Promise<void>;
     prepareSession(id: string, targetRole?: string | undefined, selectionOnly?: boolean): Promise<void>;
     attach(id: string): Promise<void>;
     needsSelection(id: string, nextRole?: string): boolean;
@@ -40,6 +41,4 @@ export declare class DynamicsHost {
     private registerSource;
     dispose(): void;
 }
-/** Must run before constructing the bindings store. */
-export declare function recoverDynamicsSelections(root: string): void;
 export declare function candidateOperation(snapshot: Snapshot, source: SourceHandle, start: number, call: number, changes: Operation['changes']): Operation;

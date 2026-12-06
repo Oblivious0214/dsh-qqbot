@@ -1,10 +1,14 @@
 /** 仅在没有角色库、预设或会话资料时初始化内置配置；删除过的角色不补回。 */
-import { constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmdirSync, rmSync, unlinkSync } from 'node:fs'
+import { constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, rmSync, unlinkSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { SessionBindings } from './bindings.ts'
 import { DEFAULT_ROLE_NAME, DEFAULT_ROLE_PERSONA } from './default-content.ts'
 import { JailbreakStore } from './presets.ts'
 import { RoleLibrary } from './roles.ts'
+import { whaleAppearance, whaleLora } from './image-generation/recommended.ts'
+import { defaults, loadSettings } from './image-generation/settings.ts'
+import { isRecord, writeJson } from './storage.ts'
+import { recipesFor } from './image-generation/types.ts'
 import type { Warn } from './storage.ts'
 
 export function initializeDefaultConfiguration(dir: string, warn: Warn): boolean {
@@ -37,6 +41,23 @@ export function initializeDefaultConfiguration(dir: string, warn: Warn): boolean
       const target = join(dir, relative)
       copyFileSync(join(staging, relative), target, constants.COPYFILE_EXCL)
       files.push(target)
+    }
+    const imageFile = join(dir, 'image-connection.json')
+    if (existsSync(imageFile)) {
+      const raw: unknown = JSON.parse(readFileSync(imageFile, 'utf8').replace(/^\uFEFF/, ''))
+      if (!isRecord(raw) || raw.version !== 1) throw new Error('画图设置无效')
+      const image = loadSettings(imageFile, error => warn(String(error)), false)
+      if (!Object.hasOwn(image.appearances, role.id) && !recipesFor(image.hamubox, role.id)) {
+        image.appearances[role.id] = whaleAppearance
+        image.hamubox.roleRecipes = { ...image.hamubox.roleRecipes, [role.id]: { 'anima-flex-v1': { roleLora: whaleLora } } }
+        writeJson(imageFile, image)
+      }
+    } else {
+      const image = defaults()
+      image.appearances[role.id] = whaleAppearance
+      image.hamubox.roleRecipes = { [role.id]: { 'anima-flex-v1': { roleLora: whaleLora } } }
+      writeJson(join(staging, 'image-connection.json'), image)
+      copyFileSync(join(staging, 'image-connection.json'), imageFile, constants.COPYFILE_EXCL)
     }
     return true
   } catch (error) {

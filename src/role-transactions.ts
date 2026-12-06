@@ -2,12 +2,12 @@
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
-import { FileDataTransaction, inside, type TransactionFault } from './data-transactions.ts'
+import { inside, type TransactionFault } from './data-transactions.ts'
 import { digest } from './role-dynamics/history.ts'
 import type { RoleDynamicsService, RolePersistencePort } from './role-dynamics/service.ts'
 import type { Maintenance } from './maintenance.ts'
-import type { PreparedRoleSave, Role, RoleLibrary, RoleTransactions } from './roles.ts'
-import { renameWithRetry } from './storage.ts'
+import type { PrepareRoleRemovalEdit, PreparedRoleSave, Role, RoleLibrary, RoleTransactions } from './roles.ts'
+import { renameWithRetry, writeText } from './storage.ts'
 
 export const progressDirectory = (root: string, id: string) => join(root, 'role-dynamics', 'roles', createHash('sha256').update(id).digest('hex'))
 export class RoleDataTransactions implements RoleTransactions {
@@ -16,7 +16,6 @@ export class RoleDataTransactions implements RoleTransactions {
   private unregister: (() => void) | undefined
   constructor(private readonly roles: RoleLibrary, private readonly options: { dynamics?: RoleDynamicsService; maintenance?: Maintenance; prepareHistory?(roleId: string): Promise<void>; invalidated?(): void; fault?: TransactionFault } = {}) {
     this.root = dirname(roles.dir)
-    FileDataTransaction.recover(this.root, 'role-transactions')
     roles.useTransactions(this)
     if (options.dynamics && options.maintenance) {
       const service = options.dynamics
@@ -60,7 +59,7 @@ export class RoleDataTransactions implements RoleTransactions {
       if (core && current?.dynamics && next && !compatible && !draft.resetDynamics) throw new Error('需要重置该角色各会话进度后应用')
       if (!next && existsSync(progress) && !draft.resetDynamics) throw new Error('删除动态设定需要重置该角色各会话进度后应用')
       guard()
-      const tx = FileDataTransaction.prepare(this.root, 'role-transactions', [prepared.create ? dirname(prepared.file) : prepared.file, progress], { kind: 'configuration', roleId: id, from: current?.dynamicsRevision, to: digest(next ?? null) }, this.options.fault)
+      const tx = this.roles.fileTransactions.prepare([prepared.create ? dirname(prepared.file) : prepared.file, progress], { kind: 'configuration', roleId: id, from: current?.dynamicsRevision, to: digest(next ?? null) }, this.options.fault)
       try {
         tx.expectFile(prepared.file, prepared.text, prepared.create)
         if (core && current?.dynamics) {
@@ -87,10 +86,10 @@ export class RoleDataTransactions implements RoleTransactions {
           catch (recovery) { this.roles.gate(id, true); throw new Error('角色保存失败，事务需要恢复，资料门禁保持关闭', { cause: new AggregateError([error, recovery]) }) }
         }
         throw error
-      }
+      } finally { tx.endAttempt() }
     })
   }
-  remove(id: string, extras: readonly string[]): Promise<string> {
+  remove(id: string, extras: readonly string[], prepareEdit?: PrepareRoleRemovalEdit): Promise<string> {
     return this.run(id, async (guard, core) => {
       const file = this.roles.fileFor(id)
       if (!file) throw new Error('角色已不存在')
@@ -98,12 +97,14 @@ export class RoleDataTransactions implements RoleTransactions {
       const progress = progressDirectory(this.root, id)
       await core?.prepare()
       const paths = [source, ...extras].filter(path => existsSync(inside(this.root, path)))
-      const tx = FileDataTransaction.prepare(this.root, 'role-transactions', [...paths, progress], { kind: 'remove', roleId: id, sources: paths }, this.options.fault)
+      const edit = prepareEdit?.()
+      const tx = this.roles.fileTransactions.prepare([...paths, progress, ...(edit ? [edit.file] : [])], { kind: 'remove', roleId: id, sources: paths }, this.options.fault)
       const trash = join(this.root, 'roles-trash', tx.manifest.stamp)
       try {
         guard(); core?.detach(tx.manifest.stamp)
         mkdirSync(trash, { recursive: true })
         for (let index = 0; index < paths.length; index++) renameWithRetry(paths[index]!, join(trash, `${index}-${basename(paths[index]!)}`))
+        if (edit) { tx.expectFile(edit.file, edit.text); writeText(edit.file, edit.text) }
         tx.changed(); guard(); tx.commit(); return tx.manifest.stamp
       } catch (error) {
         if (!tx.committed) {
@@ -117,7 +118,7 @@ export class RoleDataTransactions implements RoleTransactions {
           } catch (recovery) { this.roles.gate(id, true); throw new Error('角色回收失败，事务需要恢复', { cause: new AggregateError([error, recovery]) }) }
         }
         throw error
-      }
+      } finally { tx.endAttempt() }
     })
   }
   async restore(stamp: string): Promise<void> {
@@ -132,7 +133,7 @@ export class RoleDataTransactions implements RoleTransactions {
       const trash = inside(this.root, join(this.root, 'roles-trash', stamp))
       const coreTrash = inside(this.root, join(this.root, 'role-dynamics', 'trash', `${digest(roleId)}-${stamp}`))
       const paths = [...sources, progress, trash, coreTrash]
-      const tx = FileDataTransaction.prepare(this.root, 'role-transactions', paths, { kind: 'restore', roleId, stamp }, this.options.fault)
+      const tx = this.roles.fileTransactions.prepare(paths, { kind: 'restore', roleId, stamp }, this.options.fault)
       try {
         guard()
         if (existsSync(coreTrash)) { if (!core) throw new Error('动态进度服务未接入'); core.restore(stamp) }
@@ -148,7 +149,7 @@ export class RoleDataTransactions implements RoleTransactions {
           catch (recovery) { this.roles.gate(roleId, true); throw new Error('角色恢复失败，事务需要恢复', { cause: new AggregateError([error, recovery]) }) }
         }
         throw error
-      }
+      } finally { tx.endAttempt() }
     })
   }
 }

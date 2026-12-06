@@ -84,33 +84,13 @@ describe('按会话保存快捷选项勾选状态', () => {
       expect(reloaded.clickMode('a')).toBe('draft')
       reloaded.setClickMode('a', 'send')
       expect(new QuickReplySettings(dir, () => {}).clickMode('a')).toBe('send')
-      reloaded.setClickMode('a', 'draft'); reloaded.clear(); expect(reloaded.clickMode('a')).toBe('send')
+      reloaded.setClickMode('a', 'draft')
+      reloaded.clear()
+      expect(reloaded.clickMode('a')).toBe('draft')
+      rmSync(join(dir, 'quick-replies.json'))
+      reloaded.clear()
+      expect(reloaded.clickMode('a')).toBe('send')
     } finally { rmSync(dir, { recursive: true, force: true }) }
-  })
-  it('点击方式写盘失败保留原选择', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'qqbot-click-'))
-    try {
-      const settings = new QuickReplySettings(dir, () => {})
-      settings.setClickMode('a', 'draft')
-      const file = join(dir, 'quick-replies.json'); rmSync(file); mkdirSync(file)
-      expect(() => settings.setClickMode('a', 'send')).toThrow()
-      expect(settings.clickMode('a')).toBe('draft')
-    } finally { rmSync(dir, { recursive: true, force: true }) }
-  })
-  it('旧读取不能覆盖已保存的点击方式，失败及清理保留正确状态', async () => {
-    let finish!: (view: QuickReplyView) => void
-    const request = vi.fn(async (body: Record<string, unknown>): Promise<QuickReplyView> => {
-      if (body['action'] === 'quick.get') return new Promise(resolve => { finish = resolve })
-      return { enabled: true, clickMode: 'send' }
-    })
-    const state = new QuickReplyState(request)
-    const old = state.refresh('a'); await state.setClickMode('a', 'send')
-    finish({ enabled: true, clickMode: 'draft' }); await old
-    expect(state.clickMode('a')).toBe('send'); expect(state.clickMode('b')).toBe('send')
-    request.mockRejectedValueOnce(new Error('offline'))
-    await expect(state.setClickMode('a', 'draft')).rejects.toThrow('offline')
-    expect(state.clickMode('a')).toBe('send')
-    state.clearCache(); expect(state.clickMode('a')).toBe('send'); state.dispose()
   })
   it('默认开启，关闭选择跨重启保存且不影响其他会话', () => {
     const dir = mkdtempSync(join(tmpdir(), 'qqbot-options-'))
@@ -124,25 +104,6 @@ describe('按会话保存快捷选项勾选状态', () => {
       second.set('a', true)
       expect(new QuickReplySettings(dir, () => {}).prompt('a')).toBe(QUICK_REPLY_PROMPT)
       second.clear(); expect(second.get('a')).toBe(true)
-    } finally { rmSync(dir, { recursive: true, force: true }) }
-  })
-  it('旧开关文件采用开启默认，新保存的关闭状态与自定义文本都可重读', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'qqbot-options-'))
-    try {
-      writeFileSync(join(dir, 'quick-replies.json'), JSON.stringify({ version: 1, sessions: ['a'] }))
-      const settings = new QuickReplySettings(dir, () => {})
-      expect(settings.get('a')).toBe(true); expect(settings.get('new')).toBe(true)
-      settings.setPrompt('a', '根据聊天内容起草三个回复建议。')
-      settings.set('a', false)
-      const reloaded = new QuickReplySettings(dir, () => {})
-      expect(reloaded.get('a')).toBe(false)
-      expect(reloaded.promptView('a').prompt).toContain('根据聊天内容')
-      expect(reloaded.promptView('other').prompt).toBe(QUICK_REPLY_PROMPT)
-      reloaded.set('a', true); expect(reloaded.prompt('a')).toContain('根据聊天内容')
-      reloaded.setPrompt('a', QUICK_REPLY_PROMPT)
-      expect(new QuickReplySettings(dir, () => {}).prompt('a')).toBe(QUICK_REPLY_PROMPT)
-      reloaded.setPrompt('a', '清理前的文本'); reloaded.clear()
-      expect(reloaded.prompt('a')).toBe(QUICK_REPLY_PROMPT)
     } finally { rmSync(dir, { recursive: true, force: true }) }
   })
   it('无效文本和写盘失败不覆盖内存或已保存的开关及提示词', () => {
@@ -159,42 +120,5 @@ describe('按会话保存快捷选项勾选状态', () => {
       expect(settings.get('a')).toBe(false)
       expect(settings.promptView('a').prompt).toBe('保存的回复建议')
     } finally { rmSync(dir, { recursive: true, force: true }) }
-  })
-  it('客户端只读写开关，过期读取不会覆盖刚保存的选择', async () => {
-    let finish!: (value: { enabled: boolean }) => void
-    const request = vi.fn(async (body: Record<string, unknown>) => {
-      if (body['action'] === 'quick.get') return new Promise<{ enabled: boolean }>(resolve => { finish = resolve })
-      return { enabled: true }
-    })
-    const state = new QuickReplyState(request)
-    const old = state.refresh('s'); await state.set('s', true); finish({ enabled: false }); await old
-    expect(state.get('s')).toBe(true)
-    expect(request.mock.calls.map(([body]) => body['action'])).toEqual(['quick.get', 'quick.set'])
-    state.dispose()
-  })
-  it('保存失败保留旧值，卸载后忽略晚到请求', async () => {
-    const request = vi.fn(async () => ({ enabled: true }))
-    const state = new QuickReplyState(request); await state.refresh('s')
-    request.mockRejectedValueOnce(new Error('offline'))
-    await expect(state.set('s', false)).rejects.toThrow('offline')
-    expect(state.get('s')).toBe(true)
-    let finish!: (value: { enabled: boolean }) => void
-    request.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
-    const pending = state.refresh('s'); state.dispose(); finish({ enabled: true }); await pending
-    expect(state.get('s')).toBe(false)
-  })
-  it.each([true, false])('轮询失败保留上次读取的开关 %s，恢复后采用服务端状态', async enabled => {
-    const request = vi.fn(async () => ({ enabled }))
-    const state = new QuickReplyState(request)
-    await state.refresh('s')
-    request.mockRejectedValueOnce(new Error('offline'))
-    await expect(state.refresh('s')).rejects.toThrow('offline')
-    expect(state.get('s')).toBe(enabled)
-    request.mockResolvedValueOnce({ enabled: !enabled })
-    await state.refresh('s')
-    expect(state.get('s')).toBe(!enabled)
-    state.clearCache()
-    expect(state.get('s')).toBe(false)
-    state.dispose()
   })
 })

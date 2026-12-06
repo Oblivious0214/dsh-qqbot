@@ -1,3 +1,4 @@
+import { installImageGeneration } from './image-tail.tsx'
 /**
  * dsh-qqbot 浏览器端：给 qqbot 会话根节点加 data-qqbot，QQ 样式（qq-style.ts）只写在它下面；
  * DSH 设置窗口里加"QQ Bot"入口（不提供"设为默认"），侧栏提供独立新QQ会话按钮，
@@ -5,6 +6,7 @@
  * 角色选了音色时显示成语音条。
  */
 
+import { MAINTENANCE_PATH, DATA_ROOT_BUSY } from '../maintenance-types.ts'
 import { MaintenanceClient } from './maintenance.ts'
 import * as toy from '../toy/client/index.tsx'
 import * as autoReply from './auto-reply/index.tsx'
@@ -30,6 +32,7 @@ import { VoicePlayer } from './voice-player.ts'
 import { VoiceState } from './voice-state.ts'
 import { createPhoneGuide } from './phone-guide.ts'
 import { createMemeGuide } from './meme-guide.ts'
+import { createImageGuide } from './image-guide.ts'
 import { ACTION_DIALOG_CLASS, ACTION_DIALOG_CSS } from './action-dialog.tsx'
 import { UiExtensions, UiExtensionsService } from './ui-extensions.tsx'
 import { installLeftSidebar } from './left-sidebar.tsx'
@@ -43,7 +46,15 @@ type SessionId = keyof SessionListState['byId']
 // 教程启动器在 apply 中创建；通过真实服务依赖等待导航就绪，并跟随其生命周期重建。
 export const inject = ['sessions', 'slots', 'uiSession', 'layout', 'uiWorkspace', 'workspaces']
 
-export function apply(ctx: Context): void {
+export async function apply(ctx: Context): Promise<void> {
+  const response = await fetch(MAINTENANCE_PATH.slice(1), { cache: 'no-store' }).catch(() => undefined)
+  if (response?.status === 409 && (await response.json().catch(() => null))?.code === 'DATA_ROOT_BUSY') {
+    ctx.slots.inject('settings.section', () => ctx.slots.register({
+      name: 'settings.section', id: 'qqbot', order: 100, label: () => 'QQ Bot',
+    }, () => <p role="status">{DATA_ROOT_BUSY}</p>))
+    return
+  }
+
   const presetOf = (sessionId: string | null): string | undefined => {
     if (sessionId === null) return undefined
     const value = ctx.sessions.list.getSnapshot().byId[sessionId as SessionId]?.projectionValues?.agentPreset
@@ -88,10 +99,11 @@ export function apply(ctx: Context): void {
   // [qq] 分段只在 qqbot 会话里显示，标准会话交给 DSH 自带的渲染器。
   const quick = new QuickReplyState()
   ctx.effect(() => () => quick.dispose(), 'qqbot: quick reply state')
+  const images = installImageGeneration(ctx, { subscribe: listener => ctx.sessions.list.subscribe(listener), isQqbot: id => presetOf(id) === PRESET_ID }, ui)
   installSegments(ctx, {
     subscribe: listener => ctx.sessions.list.subscribe(listener),
     isQqbot: sessionId => presetOf(sessionId) === PRESET_ID,
-  }, ui, { state: voiceState, player }, quick)
+  }, ui, { state: voiceState, player }, quick, images)
   ctx.plugin(autoReply, { quick, maintenance })
   ctx.effect(() => maintenance.register(async all => {
     player.clearCache()
@@ -127,11 +139,13 @@ export function apply(ctx: Context): void {
   ctx.effect(() => () => { phoneGuide?.dispose() }, 'qqbot: phone guide')
   const memeGuide = createMemeGuide(ctx, closeEditor)
   ctx.effect(() => () => { memeGuide?.dispose() }, 'qqbot: meme guide')
+  const imageGuide = createImageGuide(ctx, closeEditor)
+  ctx.effect(() => () => { imageGuide?.dispose() }, 'qqbot: image guide')
   ctx.effect(() => closeEditor, 'qqbot: close library editor')
   ctx.slots.inject('shell.overlay', () => ctx.slots.register({
     name: 'shell.overlay',
     id: 'qqbot-library-editor',
-    inject: (): LibraryEditorInjected => ({ hooks: { editorTarget }, closeEditor, ui, voice: voiceState, extensions, memeGuide, maintenance, phoneGuide,
+    inject: (): LibraryEditorInjected => ({ hooks: { editorTarget }, closeEditor, ui, voice: voiceState, extensions, memeGuide, maintenance, phoneGuide, imageGuide,
       dynamicsContext: { catalog:ctx.sessions.list } }),
   }, LibraryEditorHost))
 

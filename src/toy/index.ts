@@ -15,7 +15,7 @@ import { DEFAULT_BURST, STATE_PATH, type ToyError, type ToyView } from './api-ty
 import { RANGES } from './core/config.ts'
 import { DEFAULT_PROACTIVITY_TEXTS, MAX_PROACTIVITY_TEXT_LENGTH, DEVICE_STATUSES, runtimeLine, type DeviceStatus, type ProactivityTexts } from './core/rules.ts'
 import { PROACTIVITY_KEYS, proactivityOfKey } from './core/safety.ts'
-import { SessionStates, validSessionId, type SessionRole } from './sessions.ts'
+import { ClaimConflict, SessionStates, validSessionId, type SessionRole } from './sessions.ts'
 import { parseSettings, SettingsStore } from './settings.ts'
 import { dataDir, isRecord } from './storage.ts'
 import { ActionLibraryStore } from './motion-library/store.ts'
@@ -66,6 +66,7 @@ function known<T extends string>(values: readonly string[] | undefined, choices:
 
 /** 请求格式不对，和"操作本身失败"区分开。 */
 export class BadRequest extends Error {}
+class PreconditionRequired extends Error {}
 
 export class ToyHost {
   readonly settings: SettingsStore
@@ -78,7 +79,9 @@ export class ToyHost {
   private registration: (() => void) | undefined
   private registry: QqbotRegistry | undefined
   private conflict = ''
+  private settingsRevision = 0
   private revision = 0
+  private cancelledAt = 0
   private controlEpoch = randomUUID()
   private disposed = false
   private readonly listeners = new Set<() => void>()
@@ -171,9 +174,12 @@ export class ToyHost {
     }
   }
 
-  view(session: string | undefined): ToyView {
+  view(session?: string): ToyView {
+    if (this.settings.retryRead()) { this.sessions.clear(); this.controlEpoch = randomUUID(); this.changed() }
     this.refreshRegistration()
     return {
+      claimProtocol: 1,
+      settingsRevision: this.settingsRevision,
       revision: this.revision,
       actionLibrary: this.actionLibrary.value,
       controlEpoch: this.controlEpoch,
@@ -222,7 +228,7 @@ export class ToyHost {
           const clip = next.library.clips.find(c => c.name === standby.preset)
           if (!clip || clip.points.length < 3 || Math.abs(clip.points[0]!.pos - clip.points.at(-1)!.pos) > 1e-6) throw new Error('待机动作的起点和终点位置不同，请换一个')
         }
-        this.actionLibrary.save(next)
+        this.actionLibrary.saveParsed(next)
       }
       catch (error) { throw new BadRequest(error instanceof Error ? error.message : String(error)) }
       this.changed()
@@ -237,14 +243,32 @@ export class ToyHost {
       this.changed()
       return undefined
     }
-    if (action === 'settings.save') {
+    const fields = body['settings']
+    const legacyRevoke = action === 'settings.save' && body['expectedControlEpoch'] === undefined
+      && body['expectedSettingsRevision'] === undefined && isRecord(fields) && fields['authorized'] === false
+    if (action === 'authorization.revoke' || legacyRevoke) {
+      this.settings.save({ ...this.settings.value, authorized: false })
+      this.controlEpoch = randomUUID()
+      this.sessions.clear()
+      this.changed()
+      if (legacyRevoke) throw new PreconditionRequired('设置已变化，请刷新页面')
+      return undefined
+    }
+    if (action === 'settings.save' || action === 'authorization.grant') {
+      if (body['expectedControlEpoch'] === undefined || body['expectedSettingsRevision'] === undefined)
+        throw new PreconditionRequired('设置已变化，请刷新页面')
+      if (body['expectedControlEpoch'] !== this.controlEpoch || body['expectedSettingsRevision'] !== this.settingsRevision)
+        throw new Error('设置已变化，请重新打开设置')
+      const grant = action === 'authorization.grant'
+      const keys = grant ? ['motion', 'hotkey'] : ['motion', 'hotkey', 'resumeHotkey', 'behavior', 'display', 'climaxPrompts', 'burst', 'pacing', 'safetyWords', 'proactivityTexts']
+      if (!isRecord(fields) || Object.keys(fields).some(key => !keys.includes(key))
+        || grant && (!Object.hasOwn(fields, 'motion') || !Object.hasOwn(fields, 'hotkey'))) throw new BadRequest('设置格式无效')
+      if (grant && (this.settings.value.enabled === false || this.conflict)) throw new Error(this.conflict || '联动已关闭')
+      const { enabled, authorized, deviceConnected, deviceIntroSeen } = this.settings.value
       let next
       try {
-        next = parseSettings(body['settings'])
-        // 普通设置表单不得用旧快照重新开启总开关。
-        next = { ...next, enabled: this.settings.value.enabled !== false,
-          ...this.settings.value.deviceIntroSeen ? { deviceIntroSeen: true } : {},
-          ...this.settings.value.deviceConnected ? { deviceConnected: true, deviceIntroSeen: true } : {} }
+        next = parseSettings(grant ? { ...this.settings.value, ...fields, authorized: true }
+          : { ...fields, enabled, authorized, deviceConnected, deviceIntroSeen })
       } catch (error) {
         throw new BadRequest(error instanceof Error ? error.message : String(error))
       }
@@ -252,8 +276,8 @@ export class ToyHost {
         const clip = this.actionLibrary.value.library.clips.find(c => c.name === next.motion.standby!.preset)
         if (!clip || clip.points.length < 3 || Math.abs(clip.points[0]!.pos - clip.points.at(-1)!.pos) > 1e-6) throw new BadRequest('待机动作须选择闭合轨迹')
       }
-      this.settings.save(next)
-      if (!next.authorized) this.controlEpoch = randomUUID()
+      this.settings.saveParsed(next)
+      this.settingsRevision++
       this.sessions.settingsChanged()
       this.changed()
       return undefined
@@ -265,16 +289,33 @@ export class ToyHost {
       if (!DEVICE_STATUSES.includes(value as DeviceStatus)) throw new BadRequest('设备状态无效')
       return value as DeviceStatus
     }
+    const claim = body['claim']
+    const ownedActions = ['session.status', 'session.climax', 'session.aftercare', 'session.climax.cancel']
+    if (ownedActions.includes(String(action)) && !this.sessions.owns(session, claim)) throw new ClaimConflict(this.sessions.view(session))
     switch (action) {
       case 'session.attach':
         if (this.conflict) throw new Error(this.conflict)
-        this.sessions.attach(session, status())
+        const requested = status()
+        if (!this.settings.value.authorized) throw new Error('请先完成首次授权')
+        if (!validSessionId(claim) || !body['expectedControlEpoch']) throw new PreconditionRequired('设置已变化，请刷新页面')
+        if (body['expectedControlEpoch'] !== this.controlEpoch) throw new ClaimConflict(this.sessions.view(session))
+        const baseline = body['expectedRevision']
+        if (typeof baseline !== 'number' || !Number.isSafeInteger(baseline)) throw new PreconditionRequired('设置已变化，请刷新页面')
+        if (baseline < this.cancelledAt || baseline > this.revision) throw new ClaimConflict(this.sessions.view(session))
+        const replace = body['replace']
+        this.sessions.attach(session, replace === undefined || requested === 'disconnected' ? requested : 'paused', claim, replace)
+        this.changed()
         return session
       case 'session.status':
         this.sessions.setStatus(session, status())
         return session
       case 'session.detach':
-        this.sessions.detach(session)
+        if (body['cancelPending'] === true && validSessionId(claim)) {
+          // Fence an in-flight attach even if its cancellation arrives first.
+          if (this.sessions.matchesAttempt(session, claim)) this.sessions.detach(session)
+          this.cancelledAt = this.revision + 1
+          this.changed()
+        } else if (this.sessions.owns(session, claim)) { this.sessions.detach(session); this.changed() }
         return session
       case 'session.climax':
         if (this.sessions.status(session) === undefined) throw new Error('本会话尚未接入联动')
@@ -388,6 +429,8 @@ export function apply(ctx: Context): void {
           if (isRecord(body) && body['action'] === 'promotion.open') return json(200, host.openPromotion())
           session = host.apply(body)
         } catch (error) {
+          if (error instanceof ClaimConflict) return json(409, { message: error.message, owner: error.owner })
+          if (error instanceof PreconditionRequired) return fail(428, 'failed', error.message)
           if (error instanceof BadRequest) return fail(400, 'bad-request', error.message)
           return fail(409, 'failed', error instanceof Error ? error.message : String(error))
         }
@@ -397,6 +440,10 @@ export function apply(ctx: Context): void {
           const revision = Number(params.get('watch'))
           if (!Number.isSafeInteger(revision)) return fail(400, 'bad-request', '同步版本无效')
           host.refreshRegistration()
+          const watched = params.get('session')
+          const claim = request.headers.get('x-qqbot-claim')
+          if (watched && claim && !host.sessions.owns(watched, claim)) return json(200, host.view(watched))
+          if (watched) host.sessions.renew(watched, claim)
           await host.watch(revision, request.signal)
         }
         const query = params.get('session') ?? undefined

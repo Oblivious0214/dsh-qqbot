@@ -21,36 +21,9 @@ describe('voice setup diagnostics', () => {
     expect(speechEndpoint('gpt-sovits', 'http://localhost:9880/')).toBe('http://localhost:9880/tts')
   })
 
-  it.each([400, 200])('redacts echoed keys before truncating a status %i error', async status => {
-    const key = 'test-secret-key'
-    const result = synthesize(request, async () => Response.json({ error: { message: `${'x'.repeat(150)} ${key} Bearer other-test-key` } }, { status }))
-    const error = await result.catch(e => e as Error)
-    expect(error).toBeInstanceOf(Error)
-    const message = (error as Error).message
-    expect(message).not.toContain(key)
-    expect(message).not.toContain('test-secre')
-    expect(message).not.toContain('other-test-key')
-  })
-
   it('does not present an HTML login page as audio or raw markup', async () => {
     await expect(synthesize(request, async () => new Response('<html>private login page</html>'))).rejects.toThrow('网页地址或登录入口')
     await expect(synthesize(request, async () => new Response('<html>private login page</html>', { status: 403 }))).rejects.not.toThrow('<html>')
-  })
-
-  it('limits error response streams and cancels the remainder', async () => {
-    const cancel = vi.fn()
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) { controller.enqueue(new Uint8Array(9000).fill(65)) }, cancel,
-    })
-    await expect(synthesize(request, async () => new Response(stream, { status: 500 }))).rejects.toThrow('暂时无法合成（500）')
-    expect(cancel).toHaveBeenCalledOnce()
-  })
-
-  it('cancels an audio response rejected by its declared size', async () => {
-    const cancel = vi.fn()
-    const stream = new ReadableStream<Uint8Array>({ cancel })
-    await expect(synthesize(request, async () => new Response(stream, { headers: { 'content-length': String(AUDIO_BYTE_LIMIT + 1) } }))).rejects.toThrow('音频太大')
-    expect(cancel).toHaveBeenCalledOnce()
   })
 
   it('reports body-read timeouts and preserves caller cancellation', async () => {

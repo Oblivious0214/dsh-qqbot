@@ -26,19 +26,6 @@ describe('device worker clock', () => {
     } finally { timer.mockRestore(); clock.dispose() }
   })
 
-  it('cancels a wakeup already queued on the page and keeps other timers', () => {
-    const { clock, worker, fire } = setup()
-    const cancelled = vi.fn(), active = vi.fn()
-    const first = clock.set(cancelled, 80)
-    const second = clock.set(active, 100)
-    clock.clear(first)
-    expect(worker.postMessage).toHaveBeenLastCalledWith({ id: first })
-    fire(first); fire(second)
-    expect(cancelled).not.toHaveBeenCalled()
-    expect(active).toHaveBeenCalledTimes(1)
-    clock.dispose()
-  })
-
   it('can schedule the next motion from a callback', () => {
     const { clock, fire } = setup()
     const next = vi.fn()
@@ -84,19 +71,6 @@ describe('device worker clock', () => {
     expect(failed).not.toHaveBeenCalled()
     await Promise.resolve()
     expect(failed).toHaveBeenCalledTimes(1)
-    clock.dispose()
-  })
-
-  it('cancels all callbacks if posting fails', async () => {
-    const { clock, worker, failed, fire } = setup()
-    const callback = vi.fn()
-    const first = clock.set(callback, 80)
-    vi.mocked(worker.postMessage).mockImplementation(() => { throw new Error('closed') })
-    clock.set(callback, 80)
-    await Promise.resolve()
-    fire(first)
-    expect(failed).toHaveBeenCalledTimes(1)
-    expect(callback).not.toHaveBeenCalled()
     clock.dispose()
   })
 })

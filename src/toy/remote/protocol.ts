@@ -1,6 +1,4 @@
 import { reduceIntent, type Intent } from '../core/intent.ts'
-
-export const REMOTE_VERSION = '0.1.1'
 export interface Route {
   adapter: 'astrbot' | 'qq-bridge'
   account: string

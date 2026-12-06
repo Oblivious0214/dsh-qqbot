@@ -22,6 +22,7 @@ export class RemoteExecutor {
   private anchorWall = 0
   private serverOffset = 0
   private armedAt = 0
+  private readonly unsubscribe: () => void
   private timer: unknown
 
   constructor(private readonly transport: Transport, config: MotionConfig, library: ActionLibrary,
@@ -31,15 +32,21 @@ export class RemoteExecutor {
       kind: transport.kind, get state() { return transport.state }, profile: transport.profile,
       subscribe: listener => transport.subscribe(listener), connect: address => transport.connect(address),
       stop: () => transport.stop(), disconnect: () => transport.disconnect(),
-      move: (position, durationMs, limits) => {
+      move: (position, durationMs, limits, permitted) => {
         if (!this.live() || this.clock.now() >= this.motionDeadline) {
           this.invalidate()
           return Promise.reject(new Error('remote-deadline'))
         }
-        return transport.move(position, durationMs, limits)
+        return transport.move(position, durationMs, limits, () => this.live() && this.clock.now() < this.motionDeadline && (permitted?.() ?? true))
       },
     }
     this.player = new MotionPlayer(guarded, {}, clock)
+    let previous = transport.state
+    this.unsubscribe = transport.subscribe(state => {
+      const lost = previous.phase === 'ready' && (state.phase !== 'ready' || previous.targetGeneration !== state.targetGeneration)
+      previous = state
+      if (lost) this.invalidate(false)
+    })
     this.configure(config)
     this.player.configureLibrary(library)
   }
@@ -53,14 +60,15 @@ export class RemoteExecutor {
   arm(): void { this.invalidate(); this.paused = false; this.armedAt = this.clock.now() }
   pause(): void { this.paused = true; this.invalidate() }
   disconnect(): void { this.paused = true; this.invalidate() }
-  dispose(): void { this.disconnect(); this.player.dispose() }
-  private invalidate(): void {
+  dispose(): void { this.unsubscribe(); this.disconnect(); this.player.dispose() }
+  private invalidate(sendStop = true): void {
     const hadLease = this.lease !== undefined
+    if (!hadLease && this.paused) return
     this.paused = true
     this.lease = undefined
     this.motionDeadline = 0
     this.clock.clear(this.timer)
-    this.player.stop('user')
+    this.player.stop('user', undefined, sendStop)
     if (hadLease) this.onInvalidated()
   }
   private live(): boolean {
@@ -117,7 +125,7 @@ export class RemoteExecutor {
     if ((this.turn !== undefined && frame.turnId !== this.turn) || frame.segment <= this.segment) return reject('segment-order')
     if (this.seen.size >= 10000) { this.invalidate(); return reject('renew-required') }
     this.seen.add(frame.commandId); this.turn = frame.turnId; this.segment = frame.segment
-    this.motionDeadline = this.clock.now() + frame.holdMs
+    this.motionDeadline = this.clock.now() + Math.min(frame.holdMs, frame.expiresAt - now)
     this.player.reveal('stop' in frame.motion ? null : frame.motion, frame.holdMs)
     this.watch()
     return this.ack(frame, 'accepted')

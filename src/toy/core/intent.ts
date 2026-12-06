@@ -17,9 +17,6 @@ export interface Intent {
   readonly action: string
 }
 
-/** 段落里的 motion 字段：三项，或 `{ "stop": true }`。提示词只教写全，只写变化项也接受。 */
-export type MotionCommand = Partial<Intent> | { readonly stop: true }
-
 export const RANGE_LABELS: Record<RangeName, string> = {
   full: '全程', lower_half: '偏根部半程', upper_half: '偏龟头半程', lower: '根部', middle: '中段', upper: '龟头',
 }
@@ -41,7 +38,7 @@ export function actionName(value: unknown): string | undefined {
  * 字段相同时返回 previous 本身，调用方据此判断"没有变化，不重启节奏"。
  * 首次启动或停止之后必须三项齐全，否则抛出。
  */
-export function reduceIntent(previous: Intent | null, command: unknown): Intent | null {
+export function reduceIntent(previous: Intent | null, command: unknown, chosen?: string): Intent | null {
   if (!isRecord(command)) throw new Error('motion 须为对象')
   if (command['stop'] === true && Object.keys(command).length === 1) return null
   const keys = Object.keys(command)
@@ -50,7 +47,8 @@ export function reduceIntent(previous: Intent | null, command: unknown): Intent 
   }
   const pick = <T extends string>(key: string, choices: readonly T[], fallback: T | undefined): T | undefined => {
     if (!Object.hasOwn(command, key)) return fallback
-    const value = command[key]
+    const raw = command[key]
+    const value = typeof raw === 'string' ? raw.normalize('NFKC').trim().toLowerCase() : raw
     if (!choices.includes(value as T)) throw new Error(`motion.${key} 无效`)
     return value as T
   }
@@ -64,7 +62,7 @@ export function reduceIntent(previous: Intent | null, command: unknown): Intent 
   if (range === undefined || tier === undefined || action === undefined) {
     throw new Error('首次启动或停止后，motion 须写全 range、tier、action')
   }
-  if (previous !== null && previous.range === range && previous.tier === tier && previous.action === action) return previous
+  if (previous !== null && previous.range === range && previous.tier === tier && (previous.action === action || previous.action === AUTO_ACTION && action === actionName(chosen))) return previous
   return { range, tier, action }
 }
 
@@ -78,8 +76,4 @@ export function intentPosition(intent: Intent, config: MotionConfig): readonly [
     position = [center - half, center + half]
   }
   return position
-}
-
-export function sameIntent(a: Intent | null, b: Intent | null): boolean {
-  return a === b || (a !== null && b !== null && a.range === b.range && a.tier === b.tier && a.action === b.action)
 }

@@ -9,11 +9,17 @@ export declare function defaultSettings(): ToySettings;
 export declare function parseSettings(value: unknown): ToySettings;
 export declare class SettingsStore {
     private readonly file;
+    private readonly warn;
     private current;
+    private blocked;
+    private migrationVersion;
     constructor(file: string, warn: Warn);
+    retryRead(): boolean;
     static at(dir: string, warn: Warn): SettingsStore;
     reset(): void;
     get value(): ToySettings;
     /** 校验后写盘。不合法时抛出，原设置不变。 */
     save(value: unknown): ToySettings;
+    /** 宿主内部使用；next 须来自当前请求的 parseSettings。 */
+    saveParsed(next: ToySettings): ToySettings;
 }

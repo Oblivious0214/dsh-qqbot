@@ -8,7 +8,7 @@
  */
 
 import { HARD_LIMITS } from '../core/config.ts'
-import { checkMove, Listeners, type MoveLimits, type MoveResult, type Transport, type TransportState } from './transport.ts'
+import { StopTimeout, checkMove, Listeners, type MoveLimits, type MoveResult, type Transport, type TransportState } from './transport.ts'
 
 export const DEFAULT_ADDRESS = 'ws://127.0.0.1:12345'
 /** 上一包剩余不到这么多毫秒时视为已经走完。 */
@@ -53,6 +53,7 @@ interface Pending {
 }
 
 export class ButtplugConnection implements Transport {
+  readonly requiresStopAck = true
   readonly kind = 'buttplug'
   readonly profile = {}
   state: TransportState = Object.freeze({ phase: 'disconnected', message: '未连接', error: '' })
@@ -70,6 +71,9 @@ export class ButtplugConnection implements Transport {
   /** 只保存近期指令类别用于拒绝提示，不保存设备名或命令内容。 */
   private readonly sentCommands = new Map<number, string>()
   private readonly devices = new Map<number, DeviceMessages | undefined>()
+  private stopping: { generation: number; done: Promise<void> } | undefined
+  private generation = 0
+  private precision: number | undefined
   private target: number | undefined
   private handshaken = false
   private nextId = 1
@@ -87,7 +91,7 @@ export class ButtplugConnection implements Transport {
   }
 
   private setState(phase: TransportState['phase'], message: string, error = ''): void {
-    this.state = Object.freeze({ phase, message, error })
+    this.state = Object.freeze({ targetGeneration: this.generation, phase, message, error })
     this.listeners.emit(this.state)
   }
 
@@ -152,9 +156,16 @@ export class ButtplugConnection implements Transport {
     const socket = this.socket
     if (socket === undefined || socket.readyState !== 1) return Promise.reject(new Error('服务尚未连接'))
     const Id = this.nextId++
+    const generation = this.generation
     return new Promise((resolve, reject) => {
-      const label = type === 'RequestServerInfo' ? '服务握手' : '读取设备列表'
-      const timer = setTimeout(() => { this.end(socket, `${label}响应超时，连接已关闭；请检查设备服务后重连`) }, this.timeoutMs)
+      const label = type === 'RequestServerInfo' ? '服务握手' : type === 'StopDeviceCmd' ? '停止指令' : '读取设备列表'
+      const timer = setTimeout(() => {
+        if (type === 'StopDeviceCmd') {
+          this.pending.delete(Id)
+          reject(new StopTimeout(this.timeoutMs))
+          if (this.generation === generation) this.end(socket, '停止指令响应超时，连接已关闭；请检查设备服务后重连')
+        } else this.end(socket, `${label}响应超时，连接已关闭；请检查设备服务后重连`)
+      }, this.timeoutMs)
       this.pending.set(Id, { expected, resolve, reject, timer })
       try { socket.send(JSON.stringify([{ [type]: { Id, ...fields } }])) } catch { this.end(socket, '指令发送失败，连接已关闭') }
     })
@@ -187,7 +198,7 @@ export class ButtplugConnection implements Transport {
           // 不回显服务端文字：可能含设备名或不可信内容。
           const code = Number.isInteger(body['ErrorCode']) ? String(body['ErrorCode']) : '未知'
           const error = new Error(`服务端拒绝了请求（错误码 ${code}）`)
-          this.setState(this.state.phase, this.state.message, error.message)
+          if (request.expected !== 'Ok') this.setState(this.state.phase, this.state.message, error.message)
           request.reject(error)
         } else request.resolve(body)
       } else if (type === 'Error') {
@@ -220,16 +231,19 @@ export class ButtplugConnection implements Transport {
     if (!Number.isInteger(steps) || (steps as number) < 100 || (steps as number) % 100 !== 0) {
       return this.selectTarget(undefined, '服务已连接', '位移轴精度不足：StepCount 须为 100 的整数倍')
     }
-    this.selectTarget(index, '')
+    this.selectTarget(index, '', '', steps as number)
   }
 
-  private selectTarget(target: number | undefined, message: string, error = ''): void {
-    if (target !== this.target) {
+  private selectTarget(target: number | undefined, message: string, error = '', precision?: number): void {
+    if (target !== this.target || precision !== this.precision) {
       // 丢掉目标之前停止仍在场的旧设备；进入 waiting 后播放器已无法再向它发停止。
-      if (this.target !== undefined && this.devices.has(this.target)) {
-        try { this.send('StopDeviceCmd', { DeviceIndex: this.target }) } catch { return }
+      if (this.target !== undefined && target !== this.target && this.devices.get(this.target)?.StopDeviceCmd !== undefined) {
+        void this.stop().catch(() => {})
+        if (!this.socket) return
       }
       this.lastMotion = undefined
+      this.generation++
+      this.precision = precision
       this.target = target
     }
     // 无关设备的上下线不改变所选轴，也不能清掉它的已知终点。
@@ -238,6 +252,7 @@ export class ButtplugConnection implements Transport {
 
   async move(position: number, durationMs: number, limits: MoveLimits): Promise<MoveResult> {
     if (this.state.phase !== 'ready' || this.target === undefined) throw new Error('没有可用的单个位移轴')
+    if (this.stopping?.generation === this.generation) throw new Error('停止指令等待回执')
     checkMove(position, durationMs, limits)
     // 没有位置反馈：上一包还没走完，或停止之后，按 0–100 全程的最坏距离算最短时长。
     const now = this.now()
@@ -255,10 +270,22 @@ export class ButtplugConnection implements Transport {
   async stop(): Promise<void> {
     this.lastMotion = undefined
     if (this.state.phase !== 'ready' || this.target === undefined) throw new Error('没有可用的单个位移轴')
-    this.send('StopDeviceCmd', { DeviceIndex: this.target })
+    const generation = this.generation
+    if (this.stopping?.generation === generation) return this.stopping.done
+    const socket = this.socket
+    const done = this.request('StopDeviceCmd', { DeviceIndex: this.target }).then(() => {
+      if (this.generation !== generation || socket !== this.socket) throw new Error('停止目标已改变')
+    }).catch(error => {
+      if (this.generation === generation && socket === this.socket) this.end(socket, `停止指令发送失败：${String(error)}。无法确认设备已停止`)
+      throw error
+    }).finally(() => {
+      if (this.stopping?.generation === generation) this.stopping = undefined
+    })
+    this.stopping = { generation, done }
+    return done
   }
 
-  /** 运动和停止发出即返回，不等服务端的 Ok；连接出错时由 close/error 事件断开。 */
+  /** 运动指令发出即返回，拒绝由接收端处理。 */
   private send(type: string, fields: Record<string, unknown>): void {
     const socket = this.socket
     if (socket === undefined || socket.readyState !== 1) throw new Error('服务尚未连接')
@@ -288,6 +315,8 @@ export class ButtplugConnection implements Transport {
     this.pending.clear()
     this.sentCommands.clear()
     this.devices.clear()
+    this.generation++
+    this.precision = undefined
     this.target = undefined
     this.lastMotion = undefined
     this.handshaken = false

@@ -1,19 +1,14 @@
-import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { JailbreakStore } from '../src/presets.ts'
-import { RoleLibrary } from '../src/roles.ts'
-import { InterruptedImport, TavernImportStore } from '../src/tavern-import/store.ts'
-import { payload } from './tavern-import/fixtures.ts'
 import { serializeConfigurationPackage, parseConfigurationPackage } from '../src/config-package.ts'
 const roots: string[] = []
 const a = { id: 'a', name: 'A', head: ' A\r\n原文 ', mid: '中', tail: '末' }
 const b = { id: 'b', name: 'B', head: 'B', mid: '', tail: '' }
 const legacy = { version: 1, default: 'b', presets: [a, b], roles: { alice: 'a', orphan: 'a' } }
 function setup() { const root = mkdtempSync(join(tmpdir(), 'qqbot-global-presets-')); roots.push(root); return root }
-const sha = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex')
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
 describe('global preset migration', () => {
   it('preserves all original bytes once, drops bindings and uses the old default on every reload', () => {
@@ -61,46 +56,5 @@ describe('global preset migration', () => {
     expect(incoming.roles[0]).not.toHaveProperty('preset')
     const out = serializeConfigurationPackage({ presets: [a], roles: [{ id: 'r', name: '角色', description: '', persona: '正文', memory: '' }] }, 'roles')
     expect(out.presets).toEqual([]); expect(out.roles[0]).not.toHaveProperty('preset')
-  })
-})
-describe('role-only tavern commit receipts with an existing preset file', () => {
-  it.each(['before-append', 'after-append'])('recovers %s with identical before/after preset bytes', point => {
-    const root = setup()
-    const data = { roles: new RoleLibrary(join(root, 'roles'), () => {}), presets: JailbreakStore.at(root, () => {}) }
-    data.presets.setCurrent('default')
-    const before = readFileSync(join(root, 'presets.json'))
-    const store = new TavernImportStore(data, { checkpoint: at => { if (at === point) throw new InterruptedImport() } })
-    const p = payload(), preview = store.preview(p)
-    expect(() => store.commit(p, preview)).toThrow(InterruptedImport)
-    new TavernImportStore(data).recover()
-    const folder = join(root, 'import-backups', readdirSync(join(root, 'import-backups'))[0]!)
-    expect(JSON.parse(readFileSync(join(folder, 'manifest.json'), 'utf8')).stage).toBe(point === 'after-append' ? 'complete' : 'rolled-back')
-    expect(data.roles.list().length).toBe(point === 'after-append' ? 1 : 0)
-    expect(readFileSync(join(root, 'presets.json'))).toEqual(before)
-  })
-})
-describe('legacy tavern recovery after migration', () => {
-  for (const kind of ['role', 'preset'] as const) it.each([false, true])(`${kind} committed=%s ignores old assignments`, committed => {
-    const root = setup(), file = join(root, 'presets.json')
-    const data = { roles: new RoleLibrary(join(root, 'roles'), () => {}), presets: JailbreakStore.at(root, () => {}) }
-    data.presets.save(a, true)
-    const before = data.presets.snapshot(), store = new TavernImportStore(data), p = payload(kind)
-    const saved = store.commit(p, store.preview(p)), after = data.presets.snapshot()
-    const folder = join(root, 'import-backups', saved.archive), manifestFile = join(folder, 'manifest.json')
-    const m = JSON.parse(readFileSync(manifestFile, 'utf8'))
-    const old = { version: 1, default: before.current, presets: before.presets, roles: { orphan: 'a' } }
-    const next = { version: 1, default: after.current, presets: after.presets, roles: { ...old.roles, ...(kind === 'role' ? { [saved.id]: before.current } : {}) } }
-    const oldBytes = JSON.stringify(old, undefined, 2) + '\n', nextBytes = JSON.stringify(next, undefined, 2) + '\n'
-    m.stage = 'prepared'; delete m.presetCommitted; m.assignments = kind === 'role' ? { [saved.id]: before.current } : {}
-    m.oldPresetHash = sha(oldBytes); m.newPresetHash = sha(nextBytes)
-    writeFileSync(manifestFile, JSON.stringify(m)); writeFileSync(file, committed ? nextBytes : oldBytes)
-    const reloaded = { roles: new RoleLibrary(join(root, 'roles'), () => {}), presets: JailbreakStore.at(root, () => {}) }
-    new TavernImportStore(reloaded).recover()
-    expect(JSON.parse(readFileSync(manifestFile, 'utf8')).stage).toBe(committed ? 'complete' : 'rolled-back')
-    expect(reloaded.presets.snapshot()).not.toHaveProperty('roles')
-    expect(reloaded.presets.currentId).toBe(before.current)
-    if (kind === 'role') expect(reloaded.roles.get(saved.id) !== undefined).toBe(committed)
-    else expect(reloaded.presets.get(saved.id) !== undefined).toBe(committed)
-    expect(readdirSync(root)).toContain('presets.json.pre-v2')
   })
 })

@@ -38,6 +38,7 @@ export declare class VoiceStore {
     /** 同一份资料的界面写操作排队，凭据写入期间不被另一页面覆盖。 */
     action<T>(run: () => Promise<T>): Promise<T>;
     clearCache(): void;
+    private generation;
     private get file();
     private get data();
     private write;
@@ -55,6 +56,7 @@ export declare class VoiceStore {
     draftEngine(value: unknown): VoiceEngine;
     commitEngine(engine: VoiceEngine): VoiceEngine;
     /** 还有音色用它时不能删，免得角色的音色悄悄失效。 */
+    removableEngine(id: string): VoiceEngine;
     removeEngine(id: string): void;
     /** 校验音色草稿，不保存。试听没保存的音色时也用它。 */
     draftVoice(value: unknown): Omit<VoiceEntry, 'id'> & {
@@ -89,6 +91,11 @@ export declare class Speaker {
     private lifetime;
     clearCache(): void;
     constructor(store: VoiceStore, keys: () => KeyStore | undefined, cache?: AudioCache, fetchImpl?: Fetch | undefined);
+    previewRole(voice: string | undefined, text: string, signal?: AbortSignal): Promise<{
+        bytes: Uint8Array<ArrayBuffer>;
+        mime: string;
+        volume: number;
+    }>;
     /**
      * body：`{ voice: <id>, text, tone? }` 读已保存的音色；`{ draft: <音色草稿>, text }` 试听还没保存的音色。
      * 格式错误抛 BadRequest，合成失败抛 SynthError。
@@ -96,6 +103,7 @@ export declare class Speaker {
     speak(body: unknown, signal?: AbortSignal): Promise<Audio>;
 }
 export declare function audioResponse(audio: Audio): Response;
+export declare function keysForContext(ctx: Context): KeyStore | undefined;
 export declare const inject: string[];
 export declare function apply(ctx: Context): void;
 export {};

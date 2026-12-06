@@ -82,7 +82,7 @@ export class BluetoothConnection implements Transport {
   }
 
   private setState(phase: TransportState['phase'], message: string, error = ''): void {
-    this.state = Object.freeze({ phase, message, error, ...this.info === undefined ? {} : { hardware: this.info } })
+    this.state = Object.freeze({ targetGeneration: this.epoch, phase, message, error, ...this.info === undefined ? {} : { hardware: this.info } })
     this.listeners.emit(this.state)
   }
 
@@ -176,7 +176,7 @@ export class BluetoothConnection implements Transport {
     return work
   }
 
-  move(position: number, durationMs: number, limits: MoveLimits): Promise<MoveResult> {
+  move(position: number, durationMs: number, limits: MoveLimits, permitted?: () => boolean): Promise<MoveResult> {
     const token = this.serial
     const epoch = this.epoch
     const work = this.queue.catch(() => {}).then(async (): Promise<MoveResult> => {
@@ -193,6 +193,12 @@ export class BluetoothConnection implements Transport {
         })
       }
       if (token !== this.serial) return { remainingMs: 0 }
+      checkMove(position, durationMs, {
+        minPosition: Math.max(limits.minPosition, info.minPosition),
+        maxPosition: Math.min(limits.maxPosition, info.maxPosition),
+        maxSpeed: Math.min(limits.maxSpeed, info.maxSpeed),
+      })
+      if (permitted && !permitted()) return { remainingMs: 0 }
       const distance = this.lastMotion !== undefined
         ? Math.abs(position - this.lastMotion.position)
         : Math.max(Math.abs(position - HARD_LIMITS.minPosition), Math.abs(HARD_LIMITS.maxPosition - position))

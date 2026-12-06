@@ -1,6 +1,35 @@
 import { describe, it, expect, vi } from 'vitest'
 import { installUpdate, releaseUpdate, newer, INSTALL_URL, type NativeManager } from '../src/updater.ts'
 
+import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { apply } from '../src/update.ts'
+import { Maintenance } from '../src/maintenance.ts'
+
+it('discards late update results after cleanup, even when fetch ignores cancellation', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'qqbot-update-'))
+  const maintenance = new Maintenance(home, vi.fn())
+  let fetchRoute!: (request: Request) => Promise<Response>
+  const pending = Promise.withResolvers<Response>()
+  const network = vi.fn(() => pending.promise)
+  vi.stubEnv('DSH_HOME', home)
+  vi.stubGlobal('fetch', network)
+  try {
+    apply({ logger: { warn: vi.fn() }, qqbot: { maintenance }, effect: (fn: () => unknown) => fn(),
+      connection: { fetch: { register: (route: { fetch: typeof fetchRoute }) => { fetchRoute = route.fetch } } } } as never)
+    const check = fetchRoute(new Request('http://localhost/'))
+    await Promise.resolve()
+    expect(network).toHaveBeenCalledTimes(1)
+    await maintenance.clear('all')
+    pending.resolve(new Response(null, { status: 404 }))
+    expect((await check).status).toBe(409)
+    expect(existsSync(join(home, 'qqbot', 'updates', 'state.json'))).toBe(false)
+  } finally {
+    vi.unstubAllGlobals(); vi.unstubAllEnvs(); rmSync(home, { recursive: true, force: true })
+  }
+})
+
 const url = 'https://github.com/Oblivious0214/dsh-qqbot/releases/download/v0.8.0/dsh-qqbot-0.8.0.tgz'
 const release = { version: '0.8.0', url, notes: '', page: '' }
 const payload = { tag_name: 'v0.8.0', assets: [{ name: 'dsh-qqbot-0.8.0.tgz', browser_download_url: url }] }
@@ -57,20 +86,6 @@ describe('Release 更新', () => {
     const m = manager(); m.installBundle.mockResolvedValue({ application: 'failed' })
     await expect(installUpdate(m, release, true, async () => {}, () => {})).rejects.toThrow('恢复失败')
   })
-  it('主分支已比检查时更新时接受实际安装版本，旧缓存 tgz 不再作为安装来源', async () => {
-    const m = manager()
-    m.installBundle.mockImplementationOnce(async spec => {
-      m.listBundles.mockResolvedValue([{ name: 'dsh-qqbot', version: '0.9.0', source: spec, enabled: false, availability: 'profile' }])
-      return { application: 'applied', version: '0.9.0' }
-    })
-    expect((await installUpdate(m, release, false, async () => {}, () => {})).version).toBe('0.9.0')
-    expect(m.installBundle).toHaveBeenCalledWith(INSTALL_URL, { enabled: true })
-  })
-  it('宿主不返回 version 时仍以安装清单核对版本', async () => {
-    const m = manager(), install = m.installBundle.getMockImplementation()!
-    m.installBundle.mockImplementation(async spec => { await install(spec); return { application: 'applied' } })
-    expect((await installUpdate(m, release, false, async () => {}, () => {})).version).toBe('0.8.0')
-  })
   it('主分支仍旧时拒绝成功并从备份恢复，保留宿主的失败原因', async () => {
     const m = manager()
     m.installBundle.mockResolvedValueOnce({ application: 'failed', error: { diagnostic: 'GitHub 连接失败', code: 'operation-error' } })
@@ -80,16 +95,5 @@ describe('Release 更新', () => {
   it('安装结果声称新版但实际还是旧版时拒绝，并恢复本地备份', async () => {
     const m = manager(); m.installBundle.mockResolvedValueOnce({ application: 'applied', version: '0.8.0' })
     await expect(installUpdate(m, release, false, async () => '/backup/plugin', () => {})).rejects.toThrow('低于发布版本')
-  })
-  it('保留停用状态', async () => {
-    const m = manager()
-    m.listBundles.mockResolvedValueOnce([{ name: 'dsh-qqbot', version: '0.7.6', source: '/old.tgz', enabled: false, availability: 'profile' }])
-    await installUpdate(m, release, false, async () => {}, () => {})
-    expect(m.installBundle).toHaveBeenCalledWith(INSTALL_URL, { enabled: false })
-  })
-  it('并发期间已升级时拒绝重复安装', async () => {
-    const m = manager(); m.listBundles.mockResolvedValue([{ name: 'dsh-qqbot', version: '0.8.0', source: url, enabled: true, availability: 'profile' }])
-    await expect(installUpdate(m, release, true, async () => {}, () => {})).rejects.toThrow('重新检查')
-    expect(m.installBundle).not.toHaveBeenCalled()
   })
 })

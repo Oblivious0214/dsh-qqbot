@@ -4,7 +4,7 @@
   "presets": [
     {
       "name": "示例预设",
-      "head": "所有角色均为成年人。",
+      "head": "以自然、清晰的语气描述角色和场景。",
       "mid": "",
       "tail": ""
     }
@@ -15,7 +15,63 @@
       "persona": "这是一份示例角色设定，请替换为自己的内容。",
       "proactivity": "follow",
       "motionActions": ["steady"],
-      "motionRanges": ["middle"]
+      "motionRanges": ["middle"],
+      "image": {
+        "appearance": "银白短发，蓝色眼睛，深蓝风衣与星形发饰。",
+        "hamubox": {
+          "recipes": {
+            "anima-flex-v1": {
+              "baseModel": "anima_base",
+              "modelFile": {
+                "id": "mf_Gnn6BvgT4UGVNa3O",
+                "name": "anima_base",
+                "version": "V1.0",
+                "base": "Other",
+                "selectable": true,
+                "compatible": false
+              },
+              "roleLora": {
+                "id": "mf_0000000000000001",
+                "name": "示例角色 LoRA",
+                "version": "v1",
+                "base": "Anima",
+                "selectable": false,
+                "compatible": true,
+                "enabled": false,
+                "strength": 0.8,
+                "triggers": ""
+              },
+              "styleLora": {
+                "id": "mf_0000000000000002",
+                "name": "示例画风 LoRA",
+                "version": "v1",
+                "base": "Anima",
+                "selectable": false,
+                "compatible": true,
+                "enabled": false,
+                "strength": 0.5,
+                "triggers": ""
+              },
+              "styleTags": "soft lighting"
+            }
+          }
+        }
+      }
     }
-  ]
+  ],
+  "image": {
+    "prompts": {
+      "appearanceRefine": "从角色设定提取稳定可见的发型、瞳色、衣着和显著特征。只输出简洁的中文外观描述。"
+    },
+    "settings": {
+      "ratio": "2:3",
+      "promptStyle": "auto",
+      "hamubox": {
+        "model": "anima-flex-v1",
+        "resolution": "1024p",
+        "queue": "priority",
+        "tuning": { "anima-flex-v1": { "steps": 28, "cfg": 5, "sampler": "euler", "scheduler": "simple" } }
+      }
+    }
+  }
 }

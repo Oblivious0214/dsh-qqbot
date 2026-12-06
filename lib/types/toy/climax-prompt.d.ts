@@ -14,7 +14,6 @@ export type ClimaxPromptKey = typeof CLIMAX_PROMPT_KEYS[number];
 /** 用户改写过的通知；没改的不出现，用内置默认。 */
 export type ClimaxPrompts = Partial<Record<ClimaxPromptKey, string>>;
 export declare const MAX_CLIMAX_PROMPT_LENGTH = 2000;
-export declare const CLIMAX_PLACEHOLDERS: readonly ["{秒数}", "{段数}"];
 export declare const DEFAULT_CLIMAX_PROMPTS: Readonly<Record<ClimaxPromptKey, string>>;
 /** 这一阶段大约写几段：高潮期间段落按普通打字节奏显示，每段约 2–4 秒。 */
 export declare function stageCount(seconds: number, perStage: number, min: number, max: number): number;

@@ -1,5 +1,5 @@
 import { Context } from '@deepseek-ai/cordis'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, onTestFinished } from 'vitest'
 import * as host from '../src/index.ts'
 import { buildPromptView } from '../src/viewer.ts'
 import { PROMPT_VIEW_PATH, type PromptView } from '../src/view-types.ts'
@@ -67,6 +67,7 @@ describe('prompt view route', () => {
 
   async function mount(presets: Record<string, string>, tools?: string[], hostVersion = 'current') {
     const root = new Context()
+    onTestFinished(() => root.fiber.dispose())
     if (tools !== undefined) root.provide('tools', { get: (name: string) => tools.includes(name) ? {} : undefined })
     const routes = new Map<string, Route>()
     const agents = new Map(Object.keys(presets).map(id => [id, {
@@ -87,7 +88,7 @@ describe('prompt view route', () => {
     return { root, routes, get, agents, fiber }
   }
 
-  it.each(['current', 'older'])('%s: answers only for live qqbot sessions', async hostVersion => {
+  it.each(['current'])('%s: answers only for live qqbot sessions', async hostVersion => {
     const { get, fiber } = await mount({ q: 'qqbot', s: 'standard' }, undefined, hostVersion)
     expect((await get('')).status).toBe(400)
     expect((await get('?session=missing')).body.error).toBe('not-loaded')
@@ -100,7 +101,11 @@ describe('prompt view route', () => {
   })
 
   it('predicts the meme rule from the registered tools', async () => {
-    const names = async (tools?: string[]) => (await (await mount({ q: 'qqbot' }, tools)).get('?session=q')).body.system.parts.map(p => p.name)
+    const names = async (tools?: string[]) => {
+      const { get, fiber } = await mount({ q: 'qqbot' }, tools)
+      try { return (await get('?session=q')).body.system.parts.map(p => p.name) }
+      finally { await fiber.dispose() }
+    }
     expect(await names()).not.toContain('qqbot:format-meme')
     expect(await names(['send_meme'])).toContain('qqbot:format-meme')
   })

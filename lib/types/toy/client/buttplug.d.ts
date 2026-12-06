@@ -26,6 +26,7 @@ export interface ButtplugOptions {
 /** 规整服务地址：只接受 ws:// 或 wss://，不带用户名密码。 */
 export declare function normalizeAddress(raw: string): string;
 export declare class ButtplugConnection implements Transport {
+    readonly requiresStopAck = true;
     readonly kind = "buttplug";
     readonly profile: {};
     state: TransportState;
@@ -42,6 +43,9 @@ export declare class ButtplugConnection implements Transport {
     /** 只保存近期指令类别用于拒绝提示，不保存设备名或命令内容。 */
     private readonly sentCommands;
     private readonly devices;
+    private stopping;
+    private generation;
+    private precision;
     private target;
     private handshaken;
     private nextId;
@@ -58,7 +62,7 @@ export declare class ButtplugConnection implements Transport {
     private selectTarget;
     move(position: number, durationMs: number, limits: MoveLimits): Promise<MoveResult>;
     stop(): Promise<void>;
-    /** 运动和停止发出即返回，不等服务端的 Ok；连接出错时由 close/error 事件断开。 */
+    /** 运动指令发出即返回，拒绝由接收端处理。 */
     private send;
     disconnect(): void;
     private end;

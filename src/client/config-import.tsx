@@ -92,8 +92,10 @@ export function ConfigImport({ onClose, onImported }: {
     } finally { submitting.current = false; setBusy(false) }
   }
   const additions = preview?.entries.filter(entry => entry.status === 'add').length ?? 0
+  const updates = preview?.entries.filter(entry => entry.status === 'update').length ?? 0
+  const appliesImage = options.image === true && preview?.image !== undefined
   return <><ActionDialog title="导入配置" cancelLabel="关闭" confirmLabel="确认导入" busy={busy} error={error}
-    confirmDisabled={loading || additions === 0} onCancel={onClose} onConfirm={() => { void confirm() }}>
+    confirmDisabled={loading || additions + updates === 0 && !appliesImage} onCancel={onClose} onConfirm={() => { void confirm() }}>
     <div className="qc-import">
       <input ref={input} type="file" accept=".json,.zip,application/json,application/zip,application/x-zip-compressed" hidden aria-label="配置文件"
         onChange={event => { const file = event.target.files?.[0]; event.target.value = ''; void choose(file) }} />
@@ -102,16 +104,27 @@ export function ConfigImport({ onClose, onImported }: {
       {config !== undefined && <fieldset disabled={busy || loading} className="qc-options qq-settings-row">
         <label><input type="checkbox" checked={options.presets} disabled={!contents.presets} onChange={e => { changeOptions({ ...options, presets: e.target.checked }) }} />预设</label>
         <label><input type="checkbox" checked={options.roles} disabled={!contents.roles} onChange={e => { changeOptions({ ...options, roles: e.target.checked }) }} />角色</label>
-        <label>重名时<select value={options.conflict} onChange={e => { changeOptions({ ...options, conflict: e.target.value === 'copy' ? 'copy' : 'skip' }) }}>
-          <option value="skip">跳过已有内容</option><option value="copy">另存一份</option>
+        {contents.image && <label><input type="checkbox" checked={options.image === true} onChange={e => { changeOptions({ ...options, image: e.target.checked }) }} />覆盖全局画图提示词与设置</label>}
+        <label>重名时<select value={options.conflict} onChange={e => {
+          const conflict = e.target.value
+          if (conflict === 'skip' || conflict === 'copy' || conflict === 'overwrite') changeOptions({ ...options, conflict })
+        }}>
+          <option value="skip">跳过已有内容</option><option value="copy">另存一份</option><option value="overwrite">覆盖更新角色</option>
         </select></label>
       </fieldset>}
       {loading && <div role="status">正在读取预览…</div>}
       {preview !== undefined && <>
-        <div role="status">新增 {additions} 项，跳过 {preview.entries.length - additions} 项</div>
+        <div role="status">新增 {additions} 项，更新 {updates} 项，跳过 {preview.entries.length - additions - updates} 项</div>
+        {updates > 0 && <p className="ql-note">覆盖更新保留角色 ID 和会话绑定。动态设定不兼容时会重置该角色的动态进度。同名预设会跳过。</p>}
+        {preview.image && <div className="ql-note">
+          <strong>{appliesImage ? '将应用全局画图配置' : '跳过全局画图配置'}</strong>
+          {preview.image.prompts.length > 0 && <div>提示词 · {preview.image.prompts.map(key => promptLabels[key] ?? key).join('、')}</div>}
+          {preview.image.settings.length > 0 && <div>设置 · {preview.image.settings.map(key => settingLabels[key] ?? key).join('、')}</div>}
+          <div>API 密钥、连接地址、代理和画图总开关保持原值。</div>
+        </div>}
         <ul className="qc-preview" aria-label="导入预览">{preview.entries.map((entry, index) => <li key={index}>
-          <span>{entry.kind === 'preset' ? '预设' : '角色'} · {entry.target}</span>
-          <small>{entry.status === 'skip' ? '跳过' : entry.name !== entry.target ? '另存' : '新增'}</small>
+          <span>{entry.kind === 'preset' ? '预设' : '角色'} · {entry.target}{entry.image ? ' · 含画图配置' : ''}</span>
+          <small>{entry.status === 'skip' ? '跳过' : entry.status === 'update' ? '覆盖更新' : entry.name !== entry.target ? '另存' : '新增'}</small>
         </li>)}</ul>
       </>}
       {error !== undefined && config !== undefined && <div><Button size="sm" variant="outline" disabled={busy || loading}
@@ -148,3 +161,8 @@ function PasswordDialog({ busy, error, onCancel, onUnlock }: {
 }
 
 function messageOf(error: unknown): string { return error instanceof Error ? error.message : String(error) }
+
+const promptLabels: Record<string, string> = { optimizer: '绘图改写', appearanceRefine: '外观提炼', toolDescription: '画图工具说明',
+  toolParamDescription: '画图工具参数说明', appearanceRequired: '缺少外观的引导词' }
+const settingLabels: Record<string, string> = { ratio: '图片比例', promptStyle: '改写风格', 'hamubox.model': 'HamuBox 工作流',
+  'hamubox.resolution': 'HamuBox 分辨率', 'hamubox.queue': 'HamuBox 队列', 'hamubox.tuning': 'HamuBox 底模、画风与采样设置' }

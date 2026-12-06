@@ -4,6 +4,7 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
+import { existsSync, readFileSync } from 'node:fs'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import type { QqbotData } from './content.ts'
 import type {} from './index.ts'
@@ -14,7 +15,10 @@ import { normalizeMemory } from './memory-format.ts'
 import { isRecord } from './storage.ts'
 import type { UiStore } from './ui.ts'
 import { CONFIG_MAX_BYTES, CONFIG_PATH } from './config-types.ts'
-import { importConfiguration, previewConfiguration, recoverConfigurationImports } from './config-import.ts'
+import { imageSettingsFile, importConfigurationWithDynamics, previewConfiguration, recoverConfigurationImports } from './config-import.ts'
+import { serializeConfigurationPackage } from './config-package.ts'
+import { loadSettings } from './image-generation/settings.ts'
+import { imageRuntimes } from './image-generation/tool.ts'
 
 export const name = 'qqbot-library'
 
@@ -131,10 +135,22 @@ export function applyLibraryAction(data: QqbotData, body: unknown, ui?: UiStore)
     }
     case 'role.remove': {
       const id = text(body, 'id')
+      const prepareEdit = () => {
+        const file = imageSettingsFile(data)
+        if (!existsSync(file)) return
+        const settings: unknown = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
+        if (!isRecord(settings)) return
+        const hamu = isRecord(settings.hamubox) ? settings.hamubox : undefined
+        const maps = [settings.appearances, hamu?.roleRecipes, hamu?.roleLoras, hamu?.roleBaseModels].filter(isRecord)
+        if (!maps.some(map => Object.hasOwn(map, id))) return
+        for (const map of maps) delete map[id]
+        delete settings.mode
+        return { file, text: `${JSON.stringify(settings, undefined, 2)}\n` }
+      }
       if (data.roles.transactional) {
         const memory = data.memories.filePath(id)
         const avatar = ui?.avatar(id).find()?.file
-        return data.roles.removeAsync(id, [memory, avatar].filter((path): path is string => path !== undefined)).then(() => { data.memories.clearCache(); return undefined })
+        return data.roles.removeAsync(id, [memory, avatar].filter((path): path is string => path !== undefined), prepareEdit).then(() => { data.memories.clearCache(); return undefined })
       }
       // 会话绑定和默认角色都留着：角色卡放回来就恢复。没有角色的会话按无角色运行。
       // 头像跟着移到回收站：之后新建同 id 的角色不会继承旧头像。
@@ -142,7 +158,7 @@ export function applyLibraryAction(data: QqbotData, body: unknown, ui?: UiStore)
       data.roles.remove(text(body, 'id'), (trash, stamp) => {
         ui?.trashAvatar(text(body, 'id'), trash, stamp)
         data.memories.trash(text(body, 'id'), trash, stamp)
-      }, [data.memories.filePath(id), ui?.avatar(id).find()?.file].filter((path): path is string => path !== undefined))
+      }, [data.memories.filePath(id), ui?.avatar(id).find()?.file].filter((path): path is string => path !== undefined), prepareEdit)
       return
     }
     case 'role.default': {
@@ -180,6 +196,18 @@ export const inject = ['qqbot', 'connection']
 
 export function apply(ctx: Context): void {
   const data = ctx.qqbot.content
+  async function changeImageSettings<T>(work: () => Promise<T>): Promise<T> {
+    const runtime = imageRuntimes.get(data)
+    const apply = async () => {
+      const file = imageSettingsFile(data)
+      const readImage = () => existsSync(file) ? readFileSync(file, 'utf8') : undefined
+      const before = readImage()
+      const result = await work()
+      if (readImage() !== before) runtime?.reloadSettings?.()
+      return result
+    }
+    return runtime?.withSettingsWrite ? runtime.withSettingsWrite(apply) : apply()
+  }
   ctx.effect(() => ctx.connection.fetch.register({
     path: CONFIG_PATH,
     methods: ['POST'],
@@ -189,10 +217,16 @@ export function apply(ctx: Context): void {
       if (Buffer.byteLength(raw) > CONFIG_MAX_BYTES + 4096) return fail(413, 'bad-request', '配置文件不能超过 10 MB')
       let body: unknown
       try { body = JSON.parse(raw) } catch { return fail(400, 'bad-request', '配置文件不是有效的 JSON') }
-      if (!isRecord(body) || !['preview', 'import'].includes(String(body['action']))) return fail(400, 'bad-request', '配置导入请求无效')
+      if (!isRecord(body)) return fail(400, 'bad-request', '配置请求无效')
       try {
+        if (body.action === 'export') {
+          const kind = body.kind
+          if (kind !== 'roles' && kind !== 'presets' && kind !== 'all') throw new TypeError('配置导出请求无效')
+          return json(200, serializeConfigurationPackage(libraryView(data), kind, loadSettings(imageSettingsFile(data), () => {}, false)))
+        }
         if (body['action'] === 'preview') return json(200, { preview: previewConfiguration(data, body['config'], body['options']) })
-        const imported = importConfiguration(data, body['config'], body['options'], body['revision'])
+        if (body.action !== 'import') throw new TypeError('配置导入请求无效')
+        const imported = await changeImageSettings(() => importConfigurationWithDynamics(data, body.config, body.options, body.revision, ctx.qqbot.dynamicsHost))
         return json(200, { imported, library: libraryView(data, undefined, {
           meme: ctx.get('tools')?.get(MEME_TOOL) !== undefined,
           toy: ctx.qqbot.store.snapshot().extensions.some(entry => entry.name === 'toy'),
@@ -224,6 +258,9 @@ export function apply(ctx: Context): void {
             if (problem !== undefined) throw new Error(problem)
             // 手动总结和手动修改一样，已开始的对话立即换上；自动整理等下次压缩。
             data.applyMemoryToRole(id)
+          } else if (isRecord(body) && body.action === 'role.remove') {
+            const removal = body
+            saved = await changeImageSettings(async () => applyLibraryAction(data, removal, ctx.qqbot.ui))
           } else {
             saved = await applyLibraryAction(data, body, ctx.qqbot.ui)
           }

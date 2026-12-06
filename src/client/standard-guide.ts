@@ -2,7 +2,7 @@
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
 
 declare module '@deepseek-ai/dsh-api-session-controller/client' {
-  interface SessionReferenceSourceMap { qqbotVoiceGuide: unknown; qqbotMemeGuide: unknown; qqbotPhoneGuide: unknown }
+  interface SessionReferenceSourceMap { qqbotVoiceGuide: unknown; qqbotMemeGuide: unknown; qqbotPhoneGuide: unknown; qqbotImageGuide: unknown }
 }
 
 type SessionId = Awaited<ReturnType<ISessions['create']>>
@@ -23,7 +23,7 @@ export class StandardGuide<Route extends string> {
 
   constructor(
     private readonly host: StandardGuideHost,
-    private readonly source: 'qqbotVoiceGuide' | 'qqbotMemeGuide' | 'qqbotPhoneGuide',
+    private readonly source: 'qqbotVoiceGuide' | 'qqbotMemeGuide' | 'qqbotPhoneGuide' | 'qqbotImageGuide',
     private readonly promptFor: (route: Route) => string,
   ) {}
 

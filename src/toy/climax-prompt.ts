@@ -17,7 +17,6 @@ export type ClimaxPromptKey = typeof CLIMAX_PROMPT_KEYS[number]
 /** 用户改写过的通知；没改的不出现，用内置默认。 */
 export type ClimaxPrompts = Partial<Record<ClimaxPromptKey, string>>
 export const MAX_CLIMAX_PROMPT_LENGTH = 2000
-export const CLIMAX_PLACEHOLDERS = ['{秒数}', '{段数}'] as const
 
 export const DEFAULT_CLIMAX_PROMPTS: Readonly<Record<ClimaxPromptKey, string>> = Object.freeze({
   climax: '用户已经开始高潮：设备正在高强度刺激，持续 {秒数} 秒。用角色口吻陪用户冲到高潮，写约 {段数} 段，一路把节奏推到最高，在最后一段陪用户射出来。这条只写高潮过程。设备由程序控制，这条回复只写文字，不写 motion。',

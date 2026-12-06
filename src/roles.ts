@@ -19,7 +19,7 @@ import type { RoleProactivityTexts } from './library-types.ts'
 import { validateConfig } from './role-dynamics/validate.ts'
 import type { RoleDynamicsConfig } from './role-dynamics/types.ts'
 import { digest } from './role-dynamics/history.ts'
-import { FileDataTransaction } from './data-transactions.ts'
+import { TransactionDomain } from './data-transactions.ts'
 import { recoverConfigurationFiles } from './config-import-recovery.ts'
 
 export interface PreparedRoleSave {
@@ -28,9 +28,10 @@ export interface PreparedRoleSave {
 }
 export interface RoleTransactions {
   save(prepared: PreparedRoleSave): Promise<Role>
-  remove(id: string, extras: readonly string[]): Promise<string>
+  remove(id: string, extras: readonly string[], prepareEdit?: PrepareRoleRemovalEdit): Promise<string>
   restore(stamp: string): Promise<void>
 }
+export type PrepareRoleRemovalEdit = () => { file: string; text: string } | undefined
 
 export interface Role extends MemePreferences {
   readonly dynamics?: RoleDynamicsConfig
@@ -99,11 +100,11 @@ function readMemePreferences(front: string): MemePreferences {
   return result as MemePreferences
 }
 
-/** 解析一个角色文件；没有正文时返回 undefined。 */
-export function parseRole(text: string, fallbackId: string): Role | undefined {
+/** 解析一个角色文件；常规角色要求正文，外观提取还可使用简介和动态定义。 */
+export function parseRole(text: string, fallbackId: string, allowEmptyPersona = false): Role | undefined {
   const { front, body } = splitFrontmatter(text)
   const persona = body.trim()
-  if (persona === '') return undefined
+  if (!allowEmptyPersona && persona === '') return undefined
   const id = (scalar(front, 'id') ?? fallbackId).trim()
   if (id === '') return undefined
   const memeFrequency = scalar(front, 'memeFrequency')?.trim()
@@ -228,15 +229,16 @@ export class RoleLibrary {
     if (role?.dynamicsError) throw new TypeError(role.dynamicsError)
     return role?.dynamics
   }
-  fileFor(id: string): string | undefined { this.reload(); return this.files.get(id) }
+  fileFor(id: string): string | undefined { this.reload(); return this.loadedFileFor(id) }
+  loadedFileFor(id: string): string | undefined { return this.files.get(id) }
   /** 预览必须绑定实际字节，包含未知 frontmatter 和手写修改。 */
   contents(): readonly { file: string; text: string }[] { return roleEntries(this.dir).filter(([, file]) => existsSync(file)).map(([, file]) => ({ file, text: readFileSync(file, 'utf8') })) }
   private roles = new Map<string, Role>()
   /** 角色 id → 文件路径。frontmatter 里的 id 可以和文件名不同，写回时按这里找文件。 */
   private files = new Map<string, string>()
 
-  constructor(readonly dir: string, private readonly warn: Warn) {
-    FileDataTransaction.recover(dirname(dir), 'role-transactions')
+  constructor(readonly dir: string, private readonly warn: Warn,
+    readonly fileTransactions = new TransactionDomain(dirname(dir), 'role-transactions')) {
     recoverConfigurationFiles(dir)
     this.reload()
   }
@@ -316,9 +318,9 @@ export class RoleLibrary {
     if (this.transactions) return this.transactions.save(prepared)
     return this.save(value, create)
   }
-  removeAsync(id: string, extras: readonly string[] = []): Promise<string> {
+  removeAsync(id: string, extras: readonly string[] = [], prepareEdit?: PrepareRoleRemovalEdit): Promise<string> {
     if (!this.transactions) throw new Error('角色回收事务未接入')
-    return this.transactions.remove(id, extras)
+    return this.transactions.remove(id, extras, prepareEdit)
   }
   restore(stamp: string): Promise<void> {
     if (!this.transactions) throw new Error('角色回收事务未接入')
@@ -343,7 +345,7 @@ export class RoleLibrary {
    * 删除角色：移到 `<数据目录>/roles-trash/`，不真正删除文件，用户可以手动放回。
    * 目录形式的角色整个目录一起移走。alsoMove 用同一个时间戳把相关文件（头像）也移进回收站。
    */
-  remove(id: string, alsoMove?: (trashDir: string, stamp: string) => void, extras: readonly string[] = []): void {
+  remove(id: string, alsoMove?: (trashDir: string, stamp: string) => void, extras: readonly string[] = [], prepareEdit?: PrepareRoleRemovalEdit): void {
     this.assertReady(id)
     if (this.transactions || existsSync(join(dirname(this.dir), 'role-dynamics', 'roles', createHash('sha256').update(id).digest('hex')))) throw new Error('角色回收需要等待角色事务，请使用 removeAsync')
     this.reload()
@@ -352,14 +354,16 @@ export class RoleLibrary {
     const source = basename(file) === 'ROLE.md' && dirname(dirname(file)) === this.dir ? dirname(file) : file
     const trash = join(dirname(this.dir), 'roles-trash')
     mkdirSync(trash, { recursive: true })
-    const tx = FileDataTransaction.prepare(dirname(this.dir), 'role-transactions', [source, ...extras], { kind: 'static-remove', roleId: id })
+    const edit = prepareEdit?.()
+    const tx = this.fileTransactions.prepare([source, ...extras, ...(edit ? [edit.file] : [])], { kind: 'static-remove', roleId: id })
     const stamp = tx.manifest.stamp
     try {
       renameWithRetry(source, join(trash, `${stamp}-${basename(source)}`))
       alsoMove?.(trash, stamp)
+      if (edit) { tx.expectFile(edit.file, edit.text); writeText(edit.file, edit.text) }
       tx.commit()
     } catch (error) { if (!tx.committed) tx.rollback(); throw error }
-    finally { this.reload() }
+    finally { tx.endAttempt(); this.reload() }
   }
 
   get(id: string): Role | undefined {

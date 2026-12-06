@@ -60,8 +60,8 @@ export class MemoryCoordinator {
    * 会话里还没整理过的轮次范围：从上次整理之后、或当前角色这一段开始（取较晚的）到最新一轮。
    * 换过角色时只算当前角色这一段。
    */
-  pendingTurns(sessionId: string, roleId: string, latestTurn: number): number {
-    const done = this.content.memories.consolidatedTurn(roleId, sessionId) ?? 0
+  pendingTurns(sessionId: string, roleId: string, latestTurn: number, includeAttempts = false): number {
+    const done = this.content.memories.consolidatedTurn(roleId, sessionId, includeAttempts) ?? 0
     const turns = this.content.bindings.turnsOf(sessionId)
     const since = turns.findLast(item => item.role === roleId)?.turn ?? 1
     // 角色这一段从 since 开始（含），所以起点之前算 since - 1 轮已"整理过"。
@@ -70,6 +70,11 @@ export class MemoryCoordinator {
 
   /** 整理一个会话。force 时不看门槛（手动），但至少要有一轮新内容。 */
   consolidate(sessionId: string, force = false): Promise<ConsolidationOutcome> {
+    try { return this.start(sessionId, force) }
+    catch (error) { return Promise.resolve({ kind: 'failed', error: String(error) }) }
+  }
+
+  private start(sessionId: string, force: boolean): Promise<ConsolidationOutcome> {
     if (this.paused()) return Promise.resolve({ kind: 'skipped', reason: 'busy' })
     const existing = this.running.get(sessionId)
     if (existing !== undefined) return force ? existing : Promise.resolve({ kind: 'skipped', reason: 'busy' })
@@ -80,7 +85,7 @@ export class MemoryCoordinator {
     const lastRole = this.content.bindings.turnsOf(sessionId).at(-1)
     if (lastRole !== undefined && lastRole.role !== role.id) return Promise.resolve({ kind: 'skipped', reason: 'no-request' })
     const latest = session.latestTurn()
-    const pending = this.pendingTurns(sessionId, role.id, latest)
+    const pending = this.pendingTurns(sessionId, role.id, latest, !force)
     if (pending < (force ? 1 : MIN_NEW_TURNS)) return Promise.resolve({ kind: 'skipped', reason: 'too-few' })
     // 在触发时取下前缀：压缩触发时，之后旧历史会被摘要换掉。
     const input = session.capture()

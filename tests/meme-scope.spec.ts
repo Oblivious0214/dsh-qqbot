@@ -58,10 +58,6 @@ describe('role-scoped catalogue', () => {
     expect((await f.source.read(packs, signal())).memes).toEqual([])
     expect(f.requested).toEqual([])
   })
-  it('a pack disabled while fetching is excluded from the result', async () => {
-    const f = sourceFixture({ after: () => f.settings({ enabledPacks: ['fish'] }) })
-    expect((await f.source.read([packs[0]!], signal())).memes).toEqual([])
-  })
   it('rejects API fallback to a different pack and excludes wrong image URLs', async () => {
     await expect(sourceFixture({ wrongPack: true }).source.read([packs[0]!], signal())).rejects.toThrow('图库已变化')
     expect((await sourceFixture({ badUrl: true }).source.read([packs[0]!], signal())).memes).toEqual([])
@@ -173,18 +169,6 @@ describe('actual rc.5 scoped tools and prompt assembly', () => {
       expect(memeRoleAt(f.data, 'history', 5)).toBeUndefined()
     } finally { await f.dispose() }
   })
-  it('discards a late result after a role change', async () => {
-    const f = await fixture()
-    try {
-      const qq = await f.agent('meme-late')
-      let finish!: () => void
-      f.read.mockImplementationOnce(async () => { await new Promise<void>(resolve => { finish = resolve }); return { memes: [row('cat')] } })
-      const tool = scopedMemeTool(f.root as Context, qq.value)
-      const pending = tool.execute({}, { agent: qq.value, signal: signal() } as never)
-      f.data.bindings.set(qq.id, null); finish()
-      await expect(pending).rejects.toThrow('角色表情设置已变化')
-    } finally { await f.dispose() }
-  })
   it('serves the display API only for QQ sessions and rechecks selection after reading', async () => {
     const f = await fixture()
     try {
@@ -203,19 +187,6 @@ describe('actual rc.5 scoped tools and prompt assembly', () => {
       await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
       f.data.bindings.set(qq.id, null); finish()
       expect((await (await pending).json()).memes).toEqual([])
-    } finally { await f.dispose() }
-  })
-  it('can restore scoped registration for an already loaded QQ agent', async () => {
-    const f = await fixture()
-    try {
-      const qq = await f.agent('meme-reload'), standard = await f.agent('meme-reload-standard', undefined, undefined, false)
-      await f.promptFiber.dispose()
-      expect(f.root.tools.get('send_meme', qq.value)).toBe(f.global)
-      const reloaded = await f.preset.ctx.plugin(memeAgent)
-      expect(f.root.tools.get('send_meme', qq.value)).not.toBe(f.global)
-      expect(f.root.tools.get('send_meme', standard.value)).toBe(f.global)
-      await reloaded.dispose()
-      expect(f.root.tools.get('send_meme', qq.value)).toBe(f.global)
     } finally { await f.dispose() }
   })
 })

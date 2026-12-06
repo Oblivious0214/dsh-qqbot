@@ -249,8 +249,8 @@ describe('host service with data', () => {
     writeRole(join(home, 'qqbot', 'roles'), 'alice', ROLE_A)
     const previous = process.env['DSH_HOME']
     process.env['DSH_HOME'] = home
+    const root = new Context()
     try {
-      const root = new Context()
       await root.plugin(host)
       const { content, store } = root.qqbot
       content.bindings.set('s1', 'alice')
@@ -268,6 +268,10 @@ describe('host service with data', () => {
       // 外部插件按会话读当前角色；角色卡没写 proactivity 时为不限。
       expect(root.qqbot.role({ id: 's1' })).toEqual({ id: 'alice', name: '爱丽丝' })
       expect(root.qqbot.role({ id: 's2' })).toBeUndefined()
+      content.bindings.setDefaultRole('alice')
+      expect(root.qqbot.role({ id: 's2' })?.id).toBe('alice')
+      expect(root.qqbot.role({ id: 's2' }, { boundOnly: true })).toBeUndefined()
+      expect(root.qqbot.role({ id: 's1' }, { boundOnly: true })?.id).toBe('alice')
       writeRole(join(home, 'qqbot', 'roles'), 'alice', ROLE_A.replace('memeFrequency: high', 'proactivity: situational'))
       content.roles.reload()
       expect(root.qqbot.role({ id: 's1' })).toEqual({ id: 'alice', name: '爱丽丝', proactivity: 'situational' })
@@ -275,6 +279,7 @@ describe('host service with data', () => {
       content.roles.reload()
       expect(root.qqbot.role({ id: 's1' })).toEqual({ id: 'alice', name: '爱丽丝', motionActions: ['slide'], motionRanges: ['full', 'upper'] })
     } finally {
+      await root.fiber.dispose()
       process.env['DSH_HOME'] = previous
     }
   })

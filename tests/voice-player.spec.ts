@@ -95,6 +95,27 @@ describe('voice player', () => {
     expect([player.isRevealed('x:0'), player.isRevealed('x:1'), player.isRevealed('x:2')]).toEqual([false, true, true])
   })
 
+  it('keeps B listening for ended when A rejects late', async () => {
+    const { player } = setup()
+    try {
+      await player.prepare(clip('a'))
+      let rejectPlay!: (error: Error) => void
+      FakeAudio.all[0]!.play = () => new Promise<void>((_, reject) => { rejectPlay = reject })
+      const first = player.playFrom('A', [clip('a')], 0, [])
+      await tick()
+      const second = player.playFrom('B', [clip('b'), clip('c')], 0, [])
+      await tick()
+      rejectPlay(new Error('interrupted'))
+      await first
+      FakeAudio.all[1]!.finish()
+      await tick()
+      expect(player.isActive('B', clip('c').key)).toBe(true)
+      FakeAudio.all[2]!.finish()
+      await second
+      expect(player.isActive('B', clip('c').key)).toBe(false)
+    } finally { player.dispose() }
+  })
+
   it('stops when the reply leaves the page or another one starts', async () => {
     const { player } = setup()
     void player.playFrom('reply-1', [clip('a'), clip('b')], 0, [])

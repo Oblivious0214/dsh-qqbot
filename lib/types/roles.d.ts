@@ -10,6 +10,7 @@ import { type Warn } from './storage.ts';
 import type { MemePreferences } from './library-types.ts';
 import type { RoleProactivityTexts } from './library-types.ts';
 import type { RoleDynamicsConfig } from './role-dynamics/types.ts';
+import { TransactionDomain } from './data-transactions.ts';
 export interface PreparedRoleSave {
     readonly id: string;
     readonly file: string;
@@ -21,9 +22,13 @@ export interface PreparedRoleSave {
 }
 export interface RoleTransactions {
     save(prepared: PreparedRoleSave): Promise<Role>;
-    remove(id: string, extras: readonly string[]): Promise<string>;
+    remove(id: string, extras: readonly string[], prepareEdit?: PrepareRoleRemovalEdit): Promise<string>;
     restore(stamp: string): Promise<void>;
 }
+export type PrepareRoleRemovalEdit = () => {
+    file: string;
+    text: string;
+} | undefined;
 export interface Role extends MemePreferences {
     readonly dynamics?: RoleDynamicsConfig;
     /** 损坏配置保留静态资料，但所有动态／分享／覆盖路径必须报告此错误。 */
@@ -48,8 +53,8 @@ export interface Role extends MemePreferences {
 /** 接口和头像文件名接受的 id 格式。扫描时更宽松，手写的文件名不合规也能读到。 */
 export { ROLE_ID_PATTERN, isRoleProactivity, validateRoleDraft, type RoleDraft } from './role-validation.ts';
 import { type RoleDraft } from './role-validation.ts';
-/** 解析一个角色文件；没有正文时返回 undefined。 */
-export declare function parseRole(text: string, fallbackId: string): Role | undefined;
+/** 解析一个角色文件；常规角色要求正文，外观提取还可使用简介和动态定义。 */
+export declare function parseRole(text: string, fallbackId: string, allowEmptyPersona?: boolean): Role | undefined;
 /** 角色库条目：目录里有 ROLE.md，或 `.md` 文件。返回 [条目名, 文件路径, 默认 id]。 */
 export declare function roleEntries(dir: string): [entry: string, file: string, fallbackId: string][];
 /** 把编辑结果写成角色文件文本。existing 为原文件内容；新建时为空，id 写进 frontmatter，用户改目录名也不丢绑定。 */
@@ -59,6 +64,7 @@ export declare function renderRole(draft: RoleDraft & {
 export declare class RoleLibrary {
     readonly dir: string;
     private readonly warn;
+    readonly fileTransactions: TransactionDomain;
     private transactions;
     private readonly blocked;
     private readonly writing;
@@ -69,6 +75,7 @@ export declare class RoleLibrary {
     assertReady(id: string): void;
     configuration(id: string): RoleDynamicsConfig | undefined;
     fileFor(id: string): string | undefined;
+    loadedFileFor(id: string): string | undefined;
     /** 预览必须绑定实际字节，包含未知 frontmatter 和手写修改。 */
     contents(): readonly {
         file: string;
@@ -77,7 +84,7 @@ export declare class RoleLibrary {
     private roles;
     /** 角色 id → 文件路径。frontmatter 里的 id 可以和文件名不同，写回时按这里找文件。 */
     private files;
-    constructor(dir: string, warn: Warn);
+    constructor(dir: string, warn: Warn, fileTransactions?: TransactionDomain);
     /** 重新扫描目录。用户在文件里改了角色卡，下次 `/role` 时生效。 */
     reload(): void;
     /**
@@ -89,7 +96,7 @@ export declare class RoleLibrary {
     publish(prepared: PreparedRoleSave): Role;
     save(value: unknown, create: boolean): Role;
     saveAsync(value: unknown, create: boolean): Promise<Role>;
-    removeAsync(id: string, extras?: readonly string[]): Promise<string>;
+    removeAsync(id: string, extras?: readonly string[], prepareEdit?: PrepareRoleRemovalEdit): Promise<string>;
     restore(stamp: string): Promise<void>;
     /** 新角色的 id：`r-` 加 8 位十六进制，避开已有的角色和同名的文件、目录（不覆盖读不出角色的手写文件）。 */
     private freshId;
@@ -99,7 +106,7 @@ export declare class RoleLibrary {
      * 删除角色：移到 `<数据目录>/roles-trash/`，不真正删除文件，用户可以手动放回。
      * 目录形式的角色整个目录一起移走。alsoMove 用同一个时间戳把相关文件（头像）也移进回收站。
      */
-    remove(id: string, alsoMove?: (trashDir: string, stamp: string) => void, extras?: readonly string[]): void;
+    remove(id: string, alsoMove?: (trashDir: string, stamp: string) => void, extras?: readonly string[], prepareEdit?: PrepareRoleRemovalEdit): void;
     get(id: string): Role | undefined;
     list(): Role[];
 }

@@ -4,7 +4,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { QqbotData } from '../content.ts'
 import type { Maintenance } from '../maintenance.ts'
 import { RoleDataTransactions } from '../role-transactions.ts'
-import { FileDataTransaction } from '../data-transactions.ts'
+import { TransactionDomain } from '../data-transactions.ts'
 import { digest, type HistoryEvent } from './history.ts'
 import { HostHistoryView, type HistoryHost, type HostSession } from './host-history.ts'
 import { DynamicsSelections } from './selection.ts'
@@ -27,7 +27,7 @@ export class DynamicsHost {
   private readonly cleanups: (() => void)[] = []
   private disposed = false
   private generation = 0
-  constructor(private readonly ctx: Context, root: string, readonly data: QqbotData, readonly maintenance: Maintenance) {
+  constructor(private readonly ctx: Context, root: string, readonly data: QqbotData, readonly maintenance: Maintenance, selections: TransactionDomain) {
     this.history = new HostHistoryView(() => {
       const sessionQuery = ctx.get('sessionQuery' as never), sessions = ctx.get('sessions')
       if (!sessionQuery || !sessions) throw new Error('动态设定需要宿主会话历史服务')
@@ -37,7 +37,7 @@ export class DynamicsHost {
     this.selections = new DynamicsSelections(join(root, 'role-dynamics', 'selections.json'))
     this.core = new RoleDynamicsService({ store: this.store, history: this.history,
       config: id => data.roles.configuration(id), isSelected: target => data.roleIdFor({ id: target.sessionId }) === target.roleId,
-      epoch: maintenance.view().dataEpoch })
+      epoch: () => maintenance.view().dataEpoch })
     this.owner = this.core.createOwnerSource()
     this.transactions = new RoleDataTransactions(data.roles, { dynamics: this.core, maintenance,
       prepareHistory: id => this.prepareRole(id), invalidated: () => this.renew() })
@@ -53,13 +53,13 @@ export class DynamicsHost {
       maintenance.assertAvailable()
       const cut = this.history.capture(id)
       const files = [join(root, 'role-dynamics', 'selections.json'), data.bindings.filePath].filter((file): file is string => file !== undefined)
-      const tx = FileDataTransaction.prepare(root, 'selection-transactions', files, { sessionId: id })
+      const tx = selections.prepare(files, { sessionId: id })
       try {
         this.selections.record(cut, role, true); publish(); tx.commit()
       } catch (error) {
         if (!tx.committed) { tx.rollback(); data.bindings.reload() }
         throw error
-      }
+      } finally { tx.endAttempt() }
       if (before !== undefined && before !== role) this.core.invalidateTarget(before, id)
     }))
   }
@@ -78,7 +78,7 @@ export class DynamicsHost {
     }
   }
   onInvalidate(reset: () => void): () => void { this.adapters.add(reset); return () => { this.adapters.delete(reset) } }
-  private async prepareRole(id: string): Promise<void> {
+  async prepareRole(id: string): Promise<void> {
     const journal = this.store.load(id) as { progress?: { sessionId: string }[] } | undefined
     for (const sessionId of new Set(journal?.progress?.map(progress => progress.sessionId))) await this.history.prepare(sessionId)
   }
@@ -232,8 +232,6 @@ export class DynamicsHost {
     try { this.core.dispose() } finally { this.history.dispose() }
   }
 }
-/** Must run before constructing the bindings store. */
-export function recoverDynamicsSelections(root: string): void { FileDataTransaction.recover(root, 'selection-transactions') }
 export function candidateOperation(snapshot: Snapshot, source: SourceHandle, start: number, call: number, changes: Operation['changes']): Operation {
   return { operationId: digest([snapshot.generation, start, call]), baseRevision: snapshot.revision,
     configRevision: snapshot.configRevision, progressId: snapshot.progressId, generation: snapshot.generation,

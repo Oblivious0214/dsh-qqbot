@@ -31,6 +31,7 @@ export declare class RemoteExecutor {
     private anchorWall;
     private serverOffset;
     private armedAt;
+    private readonly unsubscribe;
     private timer;
     constructor(transport: Transport, config: MotionConfig, library: ActionLibrary, clock?: Clock, wallNow?: () => number, onInvalidated?: () => void, locallyPresent?: () => boolean);
     configure(config: MotionConfig): void;

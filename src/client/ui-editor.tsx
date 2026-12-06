@@ -172,45 +172,6 @@ function NumberInput({ value, min, max, step, disabled, onCommit, onEditing }: {
     onKeyDown={(event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing) commit() }} />
 }
 
-/**
- * 双句柄滑条，用于成对的上下限（迁移自 dsh-serveu 的 DualRange）。拖动时只改本地值，松手才提交，
- * 避免每一格都保存一次。两个句柄至少隔 gap。
- */
-export function DualRange({ labels, value, min, max, step, gap = step, format, disabled, onCommit }: {
-  readonly labels: readonly [string, string]; readonly value: readonly [number, number]
-  readonly min: number; readonly max: number; readonly step: number; readonly gap?: number
-  readonly format: (value: number) => string; readonly disabled?: boolean
-  readonly onCommit: (value: readonly [number, number]) => void
-}) {
-  const [draft, setDraft] = useState<readonly [number, number] | undefined>()
-  const shown = draft ?? value
-  const at = (n: number) => `${(n - min) / (max - min) * 100}%`
-  const move = (index: 0 | 1, raw: number) => {
-    const next: [number, number] = [shown[0], shown[1]]
-    next[index] = index === 0 ? Math.min(raw, shown[1] - gap) : Math.max(raw, shown[0] + gap)
-    // 除以 1/step 而不是乘 step：0.1 步进时 3 * 0.1 是 0.30000000000000004，3 / 10 是 0.3。
-    next[index] = Math.round(next[index] / step) / (1 / step)
-    setDraft(next)
-  }
-  const commit = () => {
-    if (draft === undefined) return
-    setDraft(undefined)
-    if (draft[0] !== value[0] || draft[1] !== value[1]) onCommit(draft)
-  }
-  return <div className="ql-dual">
-    <div className="ql-dual-rail" style={{ '--ql-a': at(shown[0]), '--ql-b': at(shown[1]) } as CSSProperties}>
-      <div className="ql-dual-track" />
-      {([0, 1] as const).map(index => <input key={index} type="range" min={min} max={max} step={step} value={shown[index]}
-      disabled={disabled} aria-label={labels[index]} aria-valuetext={format(shown[index])}
-      // 两个句柄重合在最右边时，下限要在上面，才拖得回来。
-      style={{ zIndex: index === 0 && shown[0] > (min + max) / 2 ? 3 : index + 1 }}
-      onChange={(event) => { move(index, Number(event.target.value)) }}
-      onPointerUp={commit} onKeyUp={commit} onBlur={commit} />)}
-    </div>
-    <output>{format(shown[0])} – {format(shown[1])}</output>
-  </div>
-}
-
 /** 渐变代表色迁移自 dsh-qq-skin（MIT，lispking）的 settings-row.tsx。 */
 const PALETTE_PREVIEWS: Record<Palette, string> = {
   classic: 'linear-gradient(135deg, #12B7F5, #A8E3FF)',
@@ -329,6 +290,7 @@ export function UiForm({ ui, onBusy, onDirty, exampleRole, extensions }: { reado
         <SwitchRow label="隐藏成功命令" checked={settings.hideCommands} disabled={busy} onChange={hideCommands => { save({ hideCommands }) }} />
         <SwitchRow label="隐藏回合统计" checked={settings.hideStats} disabled={busy} onChange={hideStats => { save({ hideStats }) }} />
         <SwitchRow label="隐藏思考过程" checked={settings.hideThinking} disabled={busy} onChange={hideThinking => { save({ hideThinking }) }} />
+        <SwitchRow label="隐藏图片提示词按钮" checked={settings.hideImagePromptCopy} disabled={busy} onChange={hideImagePromptCopy => { save({ hideImagePromptCopy }) }} />
       </div>
       {extensions !== undefined && <UiExtensionFields extensions={extensions} onBusy={setExtensionBusy} onDirty={setExtensionDirty} />}
     </section>

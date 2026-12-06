@@ -23,6 +23,7 @@ export interface PromptFeatures {
     readonly meme: boolean;
     readonly memeTool?: string;
     readonly dynamicsTool?: string;
+    readonly imageTool?: string;
 }
 /**
  * 按 SECTION_ORDER 列出本会话的各段，去掉空段。同 order 按名称排序，和 DSH 的 section 排序规则一致。

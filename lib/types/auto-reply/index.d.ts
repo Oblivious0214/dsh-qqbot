@@ -1,6 +1,11 @@
 import type { Context } from '@deepseek-ai/cordis';
 declare module '@deepseek-ai/dsh-llm' {
     interface MessageSourceMap {
+        'qqbot-extension-reply': {
+            kind: 'qqbot-extension-reply';
+            form: 'notice';
+            summary: string;
+        };
         'qqbot-auto-reply': {
             kind: 'qqbot-auto-reply';
             form: 'notice';

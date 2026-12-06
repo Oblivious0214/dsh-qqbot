@@ -11,8 +11,6 @@ export function textUnits(text: string): number {
 export const TYPING_SPEEDS = ['fast', 'normal', 'slow'] as const
 export type TypingSpeed = typeof TYPING_SPEEDS[number]
 
-export const TYPING_SPEED_LABELS: Record<TypingSpeed, string> = { fast: '快', normal: '中', slow: '慢' }
-
 const TYPING: Record<TypingSpeed, { readonly think: number; readonly perUnit: number; readonly max: number }> = {
   fast: { think: 200, perUnit: 56, max: 2800 },
   normal: { think: 320, perUnit: 88, max: 4000 },

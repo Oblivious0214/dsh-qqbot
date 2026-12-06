@@ -5,6 +5,7 @@ import type { PhoneController } from './controller.ts'
 /** 两种宿主传输共用同一请求处理，也供真实控制器回归验证。 */
 export async function phoneResponse(controller: PhoneController, request: Request): Promise<Response> {
   if (request.headers.has('x-qqbot-phone-proxy')) return Response.json({ message: '请在电脑上管理手机连接。' }, { status: 403 })
+  try { controller.snapshot() } catch (error) { return Response.json({ message: String(error) }, { status: 503 }) }
   if (request.method === 'GET') return Response.json(controller.snapshot(), { headers: { 'cache-control': 'no-store' } })
   try {
     const body: unknown = await request.json()

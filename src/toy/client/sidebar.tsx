@@ -7,7 +7,8 @@ import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry/types'
 import { Button, IconLinkOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import { MotionFineControls, ROOT_CLASS, useToy, type ToyInjected } from './panel.tsx'
-import { linkageStatus } from './status.ts'
+import { ClaimConflict } from './api.ts'
+import { criticalStop, linkageStatus, stopStatus } from './status.ts'
 import type { ToyController, ToySnapshot } from './controller.ts'
 import { HARD_LIMITS, type MotionConfig } from '../core/config.ts'
 import { mergeSettings } from './settings-merge.ts'
@@ -51,6 +52,25 @@ function ConnectionSettings({ toy, connection, controller }: { toy: ToySnapshot;
 export function ToySidebar({ sessionId, controller, connection, openSettings, openRoleProactivity }: SidebarInjected & { sessionId: string }) {
   const toy = useToy(controller)
   const [error, setError] = useState('')
+  const [request, setRequest] = useState<'pending' | 'conflict' | 'changed'>()
+  const [replace, setReplace] = useState<string>()
+  const attach = async () => {
+    setRequest('pending')
+    try {
+      await controller.attach(sessionId, replace)
+      setRequest(undefined)
+      setReplace(undefined)
+    } catch (error) {
+      if (error instanceof ClaimConflict && error.owner.ownerId) {
+        setRequest(replace ? 'changed' : 'conflict')
+        setReplace(error.owner.ownerId)
+      } else {
+        setRequest(undefined)
+        setReplace(undefined)
+        throw error
+      }
+    }
+  }
   const [manual, setManual] = useState(50)
   const [positioning, setPositioning] = useState(false)
   const [manualTarget, setManualTarget] = useState<number>()
@@ -70,14 +90,21 @@ export function ToySidebar({ sessionId, controller, connection, openSettings, op
     frame = requestAnimationFrame(refresh)
     return () => cancelAnimationFrame(frame)
   }, [ticking])
-  if (!toy.enabled) return null
+  if (!toy.enabled) return criticalStop(toy.stops.get(sessionId))
+    ? <section className={`${ROOT_CLASS} qq-settings-scope tb-sidebar`} aria-label="设备联动">
+      <StatusCard status={linkageStatus(toy, sessionId)} session={sessionId} toy={toy} controller={controller} mine={false} playback={undefined} />
+    </section> : null
   const authorized = toy.settings?.authorized === true
-  const canAttach = authorized && phase === 'ready' && toy.qqbot && toy.segments
+  const canAttach = authorized && toy.qqbot && toy.segments
   const live = mine && phase === 'ready' && toy.qqbot && toy.segments
   const control = live && !toy.paused
   const run = (task: () => Promise<void>) => { setError(''); void task().catch(reason => setError(reason instanceof Error ? reason.message : String(reason))) }
-  const status = linkageStatus(toy, sessionId)
-  const message = error || status.detail
+  const status = linkageStatus(toy, sessionId, authorized && !mine ? request : undefined)
+  const message = status.detail
+  const messageError = Boolean(error || toy.loadError || toy.transport.error || toy.activity === 'error')
+  // 状态卡显示状态标题时，说明紧跟在标题下；播放中卡内显示动作名，说明仍放在下方提示区。
+  const messageInCard = !(mine && playback !== undefined && toy.moving)
+  const actionError = error && error !== message ? error : undefined
   const interruption = controller.lastInterruption(sessionId)
   const stage = toy.phase
   return <section className={`${ROOT_CLASS} qq-settings-scope tb-sidebar`} aria-label="设备联动">
@@ -90,10 +117,13 @@ export function ToySidebar({ sessionId, controller, connection, openSettings, op
           else run(() => controller.connect(connection.get().address))
         }}>{phase === 'connecting' ? '连接中' : phase === 'waiting' ? '等待设备' : connected ? '已连接' : '连接设备'}</Button>
         <Button variant="outline" className={mine ? 'tb-sidebar-active' : undefined} aria-pressed={mine}
-          disabled={toy.busy || (!mine && !canAttach)}
+          disabled={request === 'pending' || toy.busy || (!mine && !canAttach)}
           title={mine ? '点击退出联动' : undefined}
-          onClick={() => run(() => mine ? controller.detach() : controller.attach(sessionId))}>{mine ? toy.paused ? '已暂停' : '联动中' : '启用联动'}</Button>
+          onClick={() => run(() => mine ? controller.detach() : attach())}>{request === 'pending' ? '确认中…' : !mine && replace ? '在此页接管' : mine ? toy.paused ? '已暂停' : '联动中' : '启用联动'}</Button>
+        {mine && toy.paused && <Button variant="outline" disabled={!live} onClick={() => controller.resume()}>继续设备</Button>}
+        {!mine && !toy.textReleased && toy.pausedSession === sessionId && <Button variant="outline" title="不动设备，只让回复文字继续显示。" onClick={() => controller.resumeTextOnly(sessionId)}>只恢复文字</Button>}
     </> : <Button variant="outline" onClick={openSettings}>前往授权与设置</Button>}
+        {toy.revokeFailed && <Button variant="outline" disabled={toy.busy} onClick={() => run(() => controller.revoke())}>重试撤销</Button>}
         {stage === undefined && <Button variant="outline" className="tb-burst" disabled={!control || toy.busy}
           onClick={() => { run(() => controller.burst()) }}>高潮</Button>}
         {stage?.kind === 'burst' && <Button variant="outline" disabled={toy.busy} onClick={() => { run(() => controller.cancelPhase()) }}>取消高潮</Button>}
@@ -106,7 +136,7 @@ export function ToySidebar({ sessionId, controller, connection, openSettings, op
     </div>
     <div className="tb-sidebar-controls">
     <div className="tb-sidebar-buttons">
-    <StatusCard toy={toy} controller={controller} mine={mine} playback={mine ? playback : undefined} />
+    <StatusCard status={status} detailError={messageError} session={sessionId} toy={toy} controller={controller} mine={mine} playback={mine ? playback : undefined} />
     </div>
     {<div className="tb-stroke-control" role="group" aria-label="手动定位控制">
       <small aria-hidden="true">龟头</small>
@@ -124,7 +154,8 @@ export function ToySidebar({ sessionId, controller, connection, openSettings, op
     </div>}
     </div>
     {toy.settings !== undefined && <LiveMotionControls toy={toy} controller={controller} />}
-    {message && <p className={error || toy.loadError || toy.transport.error || toy.activity === 'error' ? "tb-error" : "tb-hint"} role="status">{message}</p>}
+    {message && !messageInCard && <p className={messageError ? "tb-error" : "tb-hint"} role="status">{message}</p>}
+    {actionError && <p className="tb-error" role="alert">{actionError}</p>}
     {mine && toy.syncWarning && <p className="tb-hint" role="status">{toy.syncWarning}</p>}
     {interruption && interruption !== message && <details className="tb-sidebar-readout"><summary>最近一次中断</summary><p className="tb-hint">{interruption}</p></details>}
   </section>
@@ -189,23 +220,32 @@ function LiveMotionControls({ toy, controller }: { toy: ToySnapshot; controller:
 }
 
 /** 动作、行程、速度分行常驻；停止时保留占位。读取不续期、不发包。 */
-function StatusCard({ toy, controller, mine, playback }: {
+function StatusCard({ toy, controller, mine, playback, status, session, detailError = false }: {
+  status: ReturnType<typeof linkageStatus>; session: string; detailError?: boolean
   toy: ToySnapshot; controller: ToyController; mine: boolean; playback: ReturnType<ToyController['livePlayback']>
 }) {
   const stage = toy.phase
   const seconds = playback?.remainingMs === undefined ? undefined : Number.isFinite(playback.remainingMs) ? `${(Math.ceil(playback.remainingMs / 100) / 10).toFixed(1)} 秒` : '不自动停止'
   const active = mine && playback !== undefined
+  const label: ReactNode = status.detail
+    ? <>{status.label}<br />{detailError ? <span className="tb-error">{status.detail}</span> : status.detail}</>
+    : status.label
   const rows: [string, ReactNode][] = [
-    ['当前动作', active ? playback.name : linkageStatus(toy, toy.owner ?? '').label],
+    ['当前动作', active && toy.moving ? playback.name : label],
     ['行程', active ? playback.range ?? '—' : '—'],
     ['速度', active ? playback.speed ?? '—' : '—'],
     ['阶段', active && stage !== undefined ? stage.kind === 'burst' ? '刺激' : '温存' : '—'],
     [!active || seconds === undefined || stage !== undefined ? '剩余时间' : toy.paused ? '暂停时剩余' : playback.tail ? toy.settings?.motion.standby !== undefined && toy.mode !== 'standby' ? '转入待机' : '自动停止' : '保护停止',
       <output aria-label="剩余时间">{active ? seconds ?? '—' : '—'}</output>],
   ]
+  const record = toy.stops.get(session)
+  if (record) {
+    const [label, detail] = stopStatus(record)
+    rows.push(['停止情况', <>{label}<br />{detail}</>])
+  }
   return <div className="tb-status-card" role="status" aria-label="联动状态">
     <dl>{rows.map(([name, value]) => <div key={name}><dt>{name}</dt><dd>{value}</dd></div>)}</dl>
-    {toy.settings !== undefined && <PacingSettings controller={controller} label="段落间隔" />}
+    {toy.enabled && toy.settings !== undefined && <PacingSettings controller={controller} />}
   </div>
 }
 
@@ -214,8 +254,9 @@ function ToyTab(props: BodyProps) {
   const preset = props.useSessions(state => state.byId[props.sessionId]?.projectionValues?.agentPreset)
   const toy = useToy(props.controller)
   const { tab } = props.useTabInfo()
-  useEffect(() => { if (preset !== 'qqbot' || !toy.enabled) tab.actions.close() }, [preset, toy.enabled, tab.actions])
-  if (preset !== 'qqbot' || !toy.enabled) return null
+  const visible = toy.enabled || criticalStop(toy.stops.get(props.sessionId))
+  useEffect(() => { if (preset !== 'qqbot' || !visible) tab.actions.close() }, [preset, visible, tab.actions])
+  if (preset !== 'qqbot' || (!toy.enabled && !criticalStop(toy.stops.get(props.sessionId)))) return null
   return <ToySidebar key={props.sessionId} {...props} />
 }
 
@@ -223,9 +264,13 @@ type LauncherProps = PropsRuntime<'conversation.input.left'> & InjectFace<Sideba
 function ToyLauncher(props: LauncherProps) {
   const preset = props.useSessions(state => state.byId[props.sessionId]?.projectionValues?.agentPreset)
   const toy = useToy(props.controller)
-  if (preset !== 'qqbot' || !toy.enabled) return null
-  return <span className={ROOT_CLASS}><Button size="sm" variant="ghost" icon={<IconLinkOutlineRegular size={16} />}
-    onClick={props.open} title="打开右侧设备联动面板">设备联动</Button></span>
+  if (preset !== 'qqbot' || (!toy.enabled && !criticalStop(toy.stops.get(props.sessionId)))) return null
+  return <span className={`${ROOT_CLASS} tb-launcher-seat`}>
+    <Button size="sm" variant="ghost" className="tb-launcher" icon={<IconLinkOutlineRegular size={16} />}
+      onClick={props.open} aria-label="设备联动" title="打开右侧设备联动面板">
+      <span className="tb-launcher-label">设备联动</span>
+    </Button>
+  </span>
 }
 
 export function installToySidebar(ctx: Context, injected: SidebarInjected): void {
@@ -235,7 +280,8 @@ export function installToySidebar(ctx: Context, injected: SidebarInjected): void
       let unregister: (() => void) | undefined
       const sync = () => {
         const sessionId = inner.sidebarRight.mounted.getSnapshot()
-        const enabled = injected.controller.getSnapshot().enabled && sessionId !== undefined
+        const toy = injected.controller.getSnapshot()
+        const enabled = sessionId !== undefined && (toy.enabled || criticalStop(toy.stops.get(sessionId)))
           && inner.sessions.list.getSnapshot().byId[sessionId]?.projectionValues?.agentPreset === 'qqbot'
         if (enabled && unregister === undefined) {
           unregister = inner.sidebarRightTabs.register({
@@ -260,17 +306,18 @@ export function installToySidebar(ctx: Context, injected: SidebarInjected): void
       name: 'conversation.input.left', id: TAB_ID, order: 14,
       inject: sessionId => ({ ...injected, open: () => {
         const row = inner.sessions.list.getSnapshot().byId[sessionId]
-        if (injected.controller.getSnapshot().enabled && row?.projectionValues?.agentPreset === 'qqbot'
+        const toy = injected.controller.getSnapshot()
+        if ((toy.enabled || criticalStop(toy.stops.get(sessionId))) && row?.projectionValues?.agentPreset === 'qqbot'
           && inner.sidebarRight.mounted.getSnapshot() === sessionId) inner.sidebarRight.openTab(TOY_TAB)
       } }),
     }, ToyLauncher))
     inner.effect(() => {
-      const closeOwned = () => {
+      const closeOwned = (keepEvidence = false) => {
         for (const tab of inner.sidebarRight.openTabs.getSnapshot()) {
-          if (tab.kind === TOY_TAB) inner.sidebarRight.closeIn(tab.sessionId, tab.tabId)
+          if (tab.kind === TOY_TAB && !(keepEvidence && criticalStop(injected.controller.getSnapshot().stops.get(tab.sessionId)))) inner.sidebarRight.closeIn(tab.sessionId, tab.tabId)
         }
       }
-      const sync = () => { if (!injected.controller.getSnapshot().enabled) closeOwned() }
+      const sync = () => { if (!injected.controller.getSnapshot().enabled) closeOwned(true) }
       const unsubscribe = injected.controller.subscribe(sync)
       sync()
       return () => { unsubscribe(); closeOwned() }
@@ -279,6 +326,12 @@ export function installToySidebar(ctx: Context, injected: SidebarInjected): void
 }
 
 export const SIDEBAR_CSS = `
+.dsh-toy-buttplug.tb-launcher-seat { display: inline-flex; flex: none; }
+.dsh-toy-buttplug .tb-launcher { white-space: nowrap; }
+@container (max-width: 380px) {
+  .dsh-toy-buttplug .tb-launcher { width: 44px; min-height: 44px; padding: 0; }
+  .dsh-toy-buttplug .tb-launcher-label { display: none; }
+}
 .dsh-toy-buttplug.tb-sidebar { box-sizing: border-box; height: 100%; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 12px; color: var(--dsw-alias-text-primary); container: qqbot-toy-sidebar / inline-size; }
 .dsh-toy-buttplug .tb-sidebar-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .dsh-toy-buttplug .tb-status-card { display: grid; gap: 10px; flex-shrink: 0; padding: 12px; border: 1px solid var(--dsw-alias-border-l3, #8883); border-radius: 8px; font-size: 13px; }

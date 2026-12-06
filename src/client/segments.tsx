@@ -14,7 +14,7 @@
  * - 语音开着且这一轮角色选了音色时，默认只把显式 voice:true 的段落显示成语音条；也可选择全部转语音。
  */
 
-import { createElement, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore, type ComponentType, type CSSProperties } from 'react'
+import { createElement, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore, type ComponentType } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ChatNodeViewProps, PresentationInjected } from '@deepseek-ai/dsh-client-ui-chat/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
@@ -24,12 +24,12 @@ import { hasTimedBlock, stripTimedReply, type TimedStream } from '../vendor/dial
 import { segmentDelay } from '../ui-types.ts'
 import { decodeReply } from './decode.ts'
 import { bubbleStageIndices, splitTextBlocks } from './text-bubbles.ts'
-import { imageUrl, REPLY_ATTRIBUTE, ROLE_ATTRIBUTE } from './qq-style.ts'
+import { avatarStyle, REPLY_ATTRIBUTE, ROLE_ATTRIBUTE } from './qq-style.ts'
 import { ReplyStatus } from './reply-status.tsx'
 import { ReplyClock } from './reply-clock.ts'
 import { SegmentsService } from './segments-service.ts'
 import { SegmentAnnotations, useSegmentAnnotations } from './segment-annotations.tsx'
-import type { SessionRole, UiState } from './ui-state.ts'
+import type { UiState } from './ui-state.ts'
 import { useVoiceCards, type VoiceBubble } from './voice-cards.tsx'
 import { hidePerformanceCues, stageBlock, voiceBubbles, type DisplayBlock } from './voice-bubbles.ts'
 import type { VoicePlayer } from './voice-player.ts'
@@ -39,6 +39,7 @@ import { ReplyOptions } from './auto-reply/reply-options.tsx'
 import { useMemeScope } from './meme-scope.ts'
 import { projectMemes } from '../meme-scope.ts'
 import type { QuickReplyState } from './auto-reply/quick-state.ts'
+import { TurnImages, type ImageStore } from './image-tail.tsx'
 
 /** 语音条用到的共享状态，index.tsx 创建。 */
 export interface SegmentVoice {
@@ -105,17 +106,7 @@ class SegmentModel {
   }
 }
 
-/** 外层节点的头像变量：有头像图片用图片，没有用角色名首字。没有角色时不显示头像。 */
-function avatarStyle(ui: UiState, role: SessionRole | undefined): CSSProperties | undefined {
-  if (role === undefined || role === null) return undefined
-  const version = ui.avatarVersion(role.id)
-  const vars: Record<string, string> = version === undefined
-    ? { '--qqbot-initial': JSON.stringify(Array.from(role.name.trim())[0] ?? '') }
-    : { '--qqbot-avatar': `url("${imageUrl('avatar', version, role.id)}")` }
-  return vars as CSSProperties
-}
-
-function createView(model: SegmentModel, filter: QqbotSessionFilter, ui: UiState, voice: SegmentVoice, Native: ComponentType<NativeProps>, quick: QuickReplyState | undefined) {
+function createView(model: SegmentModel, filter: QqbotSessionFilter, ui: UiState, voice: SegmentVoice, Native: ComponentType<NativeProps>, quick: QuickReplyState | undefined, images: ImageStore | undefined) {
   // 包装后拿不到原渲染器的子槽位，改用 DSH 默认的内容工厂（和 dsh-qq-skin 相同）。
   const renderSlotFor = (props: ViewProps): NativeProps['renderSlot'] => (key, owner) => {
     if (key === 'conversation.chat.reasoning.body') {
@@ -226,6 +217,16 @@ function createView(model: SegmentModel, filter: QqbotSessionFilter, ui: UiState
     })
     const typing = frozen === undefined && model.clock.playback(props.sessionId, replyId)?.typing === true
     const salvaged = stream?.stages.some(stage => stage.salvaged === true) === true
+    const turnLocation = props.node.location.kind === 'turn' || props.node.location.kind === 'step'
+      ? props.node.location.turn : undefined
+    const tail = props.useTurnData?.('turn-tail')
+    const isClosingReply = images !== undefined
+      && props.groupPart !== 'reasoning'
+      && data.finalNode !== undefined
+      && tail?.closing?.finalNode.seq === data.finalNode.seq
+      && turnLocation?.start !== undefined
+    const dialogueDone = data.status !== 'running'
+      && (frozen !== undefined || stream === null || (count ?? stream.stages.length) >= stream.stages.length)
     const showOptions = quick !== undefined && data.status === 'settled' && frozen === undefined && decoded.error === ''
       && (stream === null || (count ?? stream.stages.length) >= stream.stages.length)
     return <><div ref={root} {...{ [REPLY_ATTRIBUTE]: '', ...hasRole ? { [ROLE_ATTRIBUTE]: '' } : {} }} style={avatarStyle(ui, role)}
@@ -233,6 +234,8 @@ function createView(model: SegmentModel, filter: QqbotSessionFilter, ui: UiState
       {createElement(Native, { ...props, node, renderSlot: renderSlotFor(props) })}
       {voiceCards.cards}
       {annotations}
+      {isClosingReply && <TurnImages store={images} ui={ui} sessionId={props.sessionId} turn={data.turn}
+        startSeq={turnLocation.start!.seq} seq={tail?.seq ?? data.finalNode!.seq} visible={dialogueDone} />}
       <ReplyStatus typing={typing} sendingVoice={frozen === undefined && voiceCards.sending} />
     </div>
       {showOptions && <ReplyOptions {...props} key={replyId} quick={quick} replies={options.replies} turn={data.turn} step={data.step} />}
@@ -264,7 +267,7 @@ function createInputObserver(model: SegmentModel, filter: QqbotSessionFilter) {
  * 包装 DSH 自带的 assistant-step 渲染器（按它声明的子槽位认出来），插件关闭时撤掉。
  * 只认自带的那一个，不去包装别的插件的包装，避免两个插件互相重包。
  */
-export function installSegments(ctx: Context, filter: QqbotSessionFilter, ui: UiState, voice: SegmentVoice, quick?: QuickReplyState): void {
+export function installSegments(ctx: Context, filter: QqbotSessionFilter, ui: UiState, voice: SegmentVoice, quick?: QuickReplyState, images?: ImageStore): void {
   const model = new SegmentModel(text => segmentDelay(text, ui.settings), (error) => { ctx.logger.warn('qqbot segments: %s', error) })
   ctx.effect(() => () => { model.dispose() }, 'qqbot: segment model')
   ctx.plugin(SegmentsService, { clock: model.clock, annotations: model.annotations })
@@ -290,7 +293,7 @@ export function installSegments(ctx: Context, filter: QqbotSessionFilter, ui: Ui
       const inject = candidate.inject as unknown as () => PresentationInjected
       remove = ctx.slots.register({
         name: 'conversation.chat.node', key: 'assistant-step', priority: -30, locale: 'chat', inject, registrant: 'dsh-qqbot',
-      }, createView(model, filter, ui, voice, Native, quick))
+      }, createView(model, filter, ui, voice, Native, quick, images))
     }
     const unsubscribe = ctx.slots.subscribe('conversation.chat.node', refresh)
     refresh()

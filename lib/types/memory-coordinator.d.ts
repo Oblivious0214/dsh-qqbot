@@ -64,9 +64,10 @@ export declare class MemoryCoordinator {
      * 会话里还没整理过的轮次范围：从上次整理之后、或当前角色这一段开始（取较晚的）到最新一轮。
      * 换过角色时只算当前角色这一段。
      */
-    pendingTurns(sessionId: string, roleId: string, latestTurn: number): number;
+    pendingTurns(sessionId: string, roleId: string, latestTurn: number, includeAttempts?: boolean): number;
     /** 整理一个会话。force 时不看门槛（手动），但至少要有一轮新内容。 */
     consolidate(sessionId: string, force?: boolean): Promise<ConsolidationOutcome>;
+    private start;
     /** 开新会话：同一角色其他还开着的会话有足够的新内容，就在后台整理。不等待。 */
     consolidateOthers(newSessionId: string, roleId: string): void;
     /** 手动整理：用这个角色最近有动静的、还开着的会话。找不到时抛出可以直接展示的错误。 */

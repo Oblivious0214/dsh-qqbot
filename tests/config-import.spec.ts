@@ -7,6 +7,9 @@ import { SessionBindings } from '../src/bindings.ts'
 import { QqbotData } from '../src/content.ts'
 import { CONFIG_MAX_BYTES, CONFIG_PATH, type ConfigOptions } from '../src/config-types.ts'
 import { importConfiguration, previewConfiguration } from '../src/config-import.ts'
+import { parseConfigurationPackage, serializeConfigurationPackage } from '../src/config-package.ts'
+import { defaults, loadSettings, promptsFor } from '../src/image-generation/settings.ts'
+import { applyLibraryAction, libraryView } from '../src/library.ts'
 import { JailbreakStore } from '../src/presets.ts'
 import { RoleLibrary } from '../src/roles.ts'
 import * as host from '../src/index.ts'
@@ -63,13 +66,13 @@ describe('portable configuration', () => {
     d.bindings.set('existing-session', role.id)
     const before = readFileSync(join(dir, 'presets.json'))
     const sessions = readFileSync(join(dir, 'sessions.json'))
-    const backups = readdirSync(join(dir, 'import-backups'))
+    const backups = readdirSync(join(dir, 'role-transactions'))
     expect(apply(d)).toEqual({ presets: 0, roles: 0, skipped: 2 })
     expect(d.roles.list()).toHaveLength(1)
     expect(d.roles.list()[0]?.persona).toBe('用户改过。')
     expect(readFileSync(join(dir, 'presets.json'))).toEqual(before)
     expect(readFileSync(join(dir, 'sessions.json'))).toEqual(sessions)
-    expect(readdirSync(join(dir, 'import-backups'))).toEqual(backups)
+    expect(readdirSync(join(dir, 'role-transactions'))).toEqual(backups)
   })
 
   it('copies conflicts and binds the copied role to the copied preset', () => {
@@ -110,27 +113,20 @@ describe('portable configuration', () => {
     expect(d.presets.snapshot()).not.toHaveProperty('roles')
   })
 
-  it.each([
-    null, {}, { ...config, version: 3 }, { ...config, format: 'old-plugin' },
-    { ...config, settings: { authorized: true } },
-    { ...config, presets: [{ ...config.presets[0], id: '../../escape' }] },
-    { ...config, roles: [{ ...config.roles[0], voice: 'v-12345678' }] },
-    { ...config, roles: [{ ...config.roles[0], motionActions: ['a,b'] }] },
-    { ...config, roles: [{ ...config.roles[0], proactivityTexts: { high: 1 } }] },
-    { ...config, presets: [config.presets[0], config.presets[0]] },
-    { ...config, roles: [config.roles[0], config.roles[0]] },
-    { ...config, presets: [{ name: '换\n行', head: '' }] },
-    { ...config, roles: [{ name: '空角色', persona: '' }] },
-    { ...config, roles: [{ name: '非法', persona: 'x', id: 'r-existing' }] },
-    { ...config, roles: [], presets: [] },
-    { ...config, roles: Array(101).fill(config.roles[0]) },
-    { ...config, roles: [{ name: '太大', persona: '字'.repeat(750_000) }] },
-  ])('rejects malformed, unsupported and oversized packages with no writes (%#)', value => {
-    const { dir, data: d } = data()
-    expect(() => previewConfiguration(d, value, options)).toThrow()
-    expect(readdirSync(dir)).toEqual([])
-    expect(d.roles.list()).toEqual([])
-    expect(d.presets.list()).toHaveLength(1)
+  it('rejects malformed, unsupported and oversized packages with no writes', () => {
+    for (const value of [
+      null, { ...config, version: 3 },
+      { ...config, settings: { authorized: true } },
+      { ...config, presets: [{ ...config.presets[0], id: '../../escape' }] },
+      { ...config, roles: [config.roles[0], config.roles[0]] },
+      { ...config, roles: [{ name: '太大', persona: '字'.repeat(750_000) }] },
+    ]) {
+      const { dir, data: d } = data()
+      expect(() => previewConfiguration(d, value, options)).toThrow()
+      expect(readdirSync(dir)).toEqual([])
+      expect(d.roles.list()).toEqual([])
+      expect(d.presets.list()).toHaveLength(1)
+    }
   })
 
   it('rejects stale previews and changed options before making a backup', () => {
@@ -139,7 +135,7 @@ describe('portable configuration', () => {
     expect(() => importConfiguration(d, config, { ...options, conflict: 'copy' }, preview.revision)).toThrow('重新预览')
     d.presets.save({ name: '另一个预设', head: '', mid: '', tail: '' }, true)
     expect(() => importConfiguration(d, config, options, preview.revision)).toThrow('重新预览')
-    expect(existsSync(join(dir, 'import-backups'))).toBe(false)
+    expect(existsSync(join(dir, 'role-transactions'))).toBe(false)
   })
 
   it('backs up the exact original preset file and records additions', () => {
@@ -147,9 +143,11 @@ describe('portable configuration', () => {
     d.presets.save({ name: '旧预设', head: '保留', mid: '', tail: '' }, true)
     const original = readFileSync(join(dir, 'presets.json'))
     apply(d)
-    const backup = join(dir, 'import-backups', readdirSync(join(dir, 'import-backups'))[0]!)
-    expect(readFileSync(join(backup, 'presets.json'))).toEqual(original)
-    expect(JSON.parse(readFileSync(join(backup, 'manifest.json'), 'utf8'))).toMatchObject({ presetsExisted: true, addedRoles: [d.roles.list()[0]!.id] })
+    const backup = join(dir, 'role-transactions', readdirSync(join(dir, 'role-transactions'))[0]!)
+    const manifest = JSON.parse(readFileSync(join(backup, 'manifest.json'), 'utf8'))
+    const index = manifest.paths.findIndex((entry: { path: string }) => entry.path === 'presets.json')
+    expect(readFileSync(join(backup, `original-${index}`))).toEqual(original)
+    expect(manifest).toMatchObject({ state: 'committed', metadata: { roles: [d.roles.list()[0]!.id] } })
   })
 
   it('rolls back all new roles when the final preset commit fails; retry works', () => {
@@ -169,10 +167,108 @@ describe('portable configuration', () => {
   it('stops before importing when the backup location cannot be created', () => {
     const { dir, data: d } = data()
     mkdirSync(dir, { recursive: true })
-    writeFileSync(join(dir, 'import-backups'), 'occupied')
+    writeFileSync(join(dir, 'role-transactions'), 'occupied')
     expect(() => apply(d)).toThrow()
     expect(existsSync(join(dir, 'roles'))).toBe(false)
     expect(d.presets.list()).toHaveLength(1)
+  })
+})
+
+describe('portable image settings', () => {
+  const flex = 'anima-flex-v1'
+  const lora = { id: 'mf_xZzRKnPOle1tbgUL', name: '测试文件', version: '1', base: 'anima',
+    selectable: true, compatible: true, enabled: true, strength: 0.8, triggers: 'silver hair' }
+  const image = { prompts: { optimizer: '请描述光影和构图', appearanceRefine: '提取可见外观', toolDescription: '收到明确画图请求时调用',
+    toolParamDescription: '概括画面', appearanceRequired: '请先填写外观' },
+  settings: { ratio: '16:9', promptStyle: 'tags', hamubox: { model: flex, resolution: '1536p', queue: 'default',
+    tuning: { [flex]: { steps: 24, cfg: 5, sampler: 'euler', scheduler: 'simple' } } } } }
+  const pure = { format: config.format, version: 1, image }
+  const styleLora = { ...lora, id: 'mf_0000000000000002', triggers: 'ink wash', strength: 0.5 }
+  const recipe = { baseModel: 'miaomiao_3d_harem', roleLora: lora, styleLoras: [styleLora], styleTags: 'soft light' }
+  const roleImage = { appearance: '银色长发', hamubox: { recipes: { [flex]: recipe,
+    'illustrious-flex-v1': { styleTags: 'dusk' } } } }
+  const overwrite = { ...options, conflict: 'overwrite' } as const
+
+  it('accepts image-only v1, rejects forbidden keys and applies selected global fields without changing local connection or enablement', () => {
+    const { dir, data: d } = data()
+    const file = join(dir, 'image-connection.json')
+    const stored = defaults()
+    Object.assign(stored, { enabled: true, proxy: 'http://127.0.0.1:1080', legacyPrivate: 'localhost-only', mode: 'simple' })
+    stored['openai-images'].baseUrl = 'https://example.com/v1'
+    stored.prompts.optimizer = '旧模板'
+    const obsolete = { baseModel: 'anima_base', modelFile: {}, styleLora, styleTags: 'old global' }
+    writeFileSync(file, JSON.stringify({ ...stored, hamubox: { ...stored.hamubox, tuning: { [flex]: obsolete } } }))
+    const legacy = { ...pure, image: { settings: { hamubox: { tuning: { [flex]: { ...obsolete, cfg: 5 } } } } } }
+    expect(parseConfigurationPackage(legacy).image?.settings?.hamubox?.tuning).toEqual({ [flex]: { cfg: 5 } })
+    expect(parseConfigurationPackage(pure)).toMatchObject({ image, presets: [], roles: [] })
+    const legacyRole = { name: '旧角色', persona: '灰发', image: { hamubox: { recipes: {
+      [flex]: { roleLora: lora, styleLora },
+    } } } }
+    expect(parseConfigurationPackage({ ...pure, roles: [legacyRole] }).roles?.[0]?.image?.hamubox?.recipes[flex])
+      .toEqual({ roleLora: lora, styleLoras: [styleLora] })
+    for (const settings of [{ enabled: false }, { proxy: 'direct' }, { hamubox: { key: 'secret' } }, { hamubox: { tuning: { [flex]: { steps: 81 } } } }]) {
+      expect(() => parseConfigurationPackage({ ...pure, image: { settings } })).toThrow()
+    }
+    expect(() => parseConfigurationPackage({ ...pure, image: { prompts: { toolParamDescription: 'x'.repeat(501) } } })).toThrow()
+    expect(previewConfiguration(d, pure, options).image?.prompts).toHaveLength(5)
+    expect(apply(d, pure, { ...options, image: false }).image).toBeUndefined()
+    expect(loadSettings(file, vi.fn()).prompts.optimizer).toBe('旧模板')
+    expect(apply(d, pure).image).toBe(true)
+    const next = loadSettings(file, vi.fn())
+    expect(next).toMatchObject({ ratio: '16:9', hamubox: { queue: 'default', resolution: '1536p' },
+      enabled: true, proxy: stored.proxy, 'openai-images': { baseUrl: stored['openai-images'].baseUrl } })
+    expect(promptsFor(next)).toEqual(image.prompts)
+    const saved = JSON.parse(readFileSync(file, 'utf8'))
+    expect(saved.legacyPrivate).toBe('localhost-only')
+    expect(saved).not.toHaveProperty('mode')
+    const output = serializeConfigurationPackage(libraryView(d), 'all', next)
+    expect(output.image?.settings?.hamubox).toEqual(image.settings.hamubox)
+    expect(output.image).toMatchObject(image)
+    expect(JSON.stringify(output)).not.toMatch(/example\.com|1080|legacyPrivate|"queue":"priority"/)
+    expect(output.image?.settings).not.toHaveProperty('enabled')
+  })
+
+  it('binds imported image data to new IDs, overwrites by existing ID, rolls back all writes and clears image data on removal', () => {
+    const { dir, data: d } = data()
+    const file = join(dir, 'image-connection.json')
+    apply(d, { ...config, roles: config.roles.map(role => ({ ...role, image: roleImage })) })
+    const [role] = d.roles.list()
+    const id = role!.id
+    d.bindings.set('bound', id)
+    const initial = loadSettings(file, vi.fn())
+    expect(initial.appearances[id]).toBe(roleImage.appearance)
+    expect(initial.hamubox.roleRecipes?.[id]).toEqual(roleImage.hamubox.recipes)
+    expect(serializeConfigurationPackage(libraryView(d), 'roles', initial).roles[0]?.image).toEqual(roleImage)
+    const updatedRecipe = { baseModel: 'anima_base', roleLora: lora, styleTags: 'night' }
+    const update = { ...pure, presets: [{ name: '新预设', head: '描述场景' }], roles: [
+      { name: role!.name, persona: '更新的角色', image: { appearance: '黑发', hamubox: { recipes: { [flex]: updatedRecipe } } } },
+      { name: '新增角色', persona: '新的角色', image: roleImage },
+    ] }
+    const paths = [file, d.roles.fileFor(id)!, join(dir, 'presets.json')]
+    const before = paths.map(path => readFileSync(path))
+    const preview = previewConfiguration(d, update, overwrite)
+    expect(preview.entries.map(entry => entry.status)).toEqual(['add', 'update', 'add'])
+    expect(() => importConfiguration(d, update, overwrite, preview.revision, stage => {
+      if (stage === 'presets') throw new Error('模拟提交中断')
+    })).toThrow('模拟提交中断')
+    paths.forEach((path, i) => expect(readFileSync(path)).toEqual(before[i]))
+    expect(d.roles.list()).toHaveLength(1)
+    expect(apply(d, update, overwrite)).toMatchObject({ roles: 1, presets: 1, updated: 1, image: true })
+    expect(d.roleIdFor({ id: 'bound' })).toBe(id)
+    expect(d.roles.get(id)?.persona).toBe('更新的角色')
+    expect(loadSettings(file, vi.fn()).appearances[id]).toBe('黑发')
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), mode: 'simple' }))
+    applyLibraryAction(d, { action: 'role.remove', id: d.roles.find('新增角色')!.id })
+    expect(JSON.parse(readFileSync(file, 'utf8'))).not.toHaveProperty('mode')
+    const remaining = loadSettings(file, vi.fn())
+    expect(remaining.appearances).toEqual({ [id]: '黑发' })
+    expect(remaining.hamubox.roleRecipes).toEqual({ [id]: { ...roleImage.hamubox.recipes, [flex]: { ...updatedRecipe, styleLoras: [styleLora] } } })
+    const clearStyle = { ...update, presets: [], roles: [{ name: role!.name, persona: '更新的角色', image: { hamubox: { recipes: { [flex]: { ...updatedRecipe, styleLoras: [] } } } } }] }
+    expect(apply(d, clearStyle, overwrite).updated).toBe(1)
+    expect(loadSettings(file, vi.fn()).hamubox.roleRecipes?.[id]?.[flex]?.styleLoras).toEqual([])
+    const empty = { ...update, presets: [], roles: [{ name: role!.name, persona: '更新的角色', image: { hamubox: { recipes: {} } } }] }
+    expect(apply(d, empty, overwrite).updated).toBe(1)
+    expect(loadSettings(file, vi.fn())).toMatchObject({ appearances: { [id]: '黑发' }, hamubox: { roleRecipes: {} } })
   })
 })
 

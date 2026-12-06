@@ -3,15 +3,18 @@ import { Button } from '@deepseek-ai/dsh-client-ui-primitives'
 import { ActionDialog } from './action-dialog.tsx'
 import type { MaintenanceClient } from './maintenance.ts'
 import type { CleanupKind } from '../maintenance-types.ts'
-import type { LibraryView } from '../library-types.ts'
-import { CONFIG_MAX_BYTES } from '../config-types.ts'
-import { serializeConfigurationPackage } from '../config-package.ts'
+import { CONFIG_MAX_BYTES, CONFIG_PATH } from '../config-types.ts'
+import { writeHeaders } from './cleanup-epoch.ts'
 
-export function DataSettings({ view, onImport, maintenance, onBusy }: { view: LibraryView; onImport(): void; maintenance?: MaintenanceClient | undefined; onBusy(busy: boolean): void }) {
+export function DataSettings({ onImport, maintenance, onBusy }: { onImport(): void; maintenance?: MaintenanceClient | undefined; onBusy(busy: boolean): void }) {
   const [error, setError] = useState('')
-  function download(kind: 'roles' | 'presets' | 'all') {
+  const [exporting, setExporting] = useState(false)
+  async function download(kind: 'roles' | 'presets' | 'all') {
+    setExporting(true)
     try {
-      const config = serializeConfigurationPackage(view, kind)
+      const response = await fetch(CONFIG_PATH, { method: 'POST', headers: writeHeaders(), body: JSON.stringify({ action: 'export', kind }) })
+      const config = await response.json()
+      if (!response.ok) throw new Error(config.message ?? '导出失败。')
       const blob = new Blob([JSON.stringify(config, null, 2)], { type: 'application/json' })
       if (blob.size > CONFIG_MAX_BYTES) throw new Error('配置超过 10 MB，无法导出为可导入文件。')
       const url = URL.createObjectURL(blob)
@@ -22,6 +25,7 @@ export function DataSettings({ view, onImport, maintenance, onBusy }: { view: Li
       setTimeout(() => URL.revokeObjectURL(url), 1000)
       setError('')
     } catch (e) { setError(e instanceof Error ? e.message : '导出失败。') }
+    finally { setExporting(false) }
   }
   return <div className="ql-main"><div className="ql-form">
     <section className="ql-data-section">
@@ -30,11 +34,11 @@ export function DataSettings({ view, onImport, maintenance, onBusy }: { view: Li
     </section>
     <section className="ql-data-section">
       <strong>导出配置</strong>
-      <p className="ql-note">角色配置包含关联的预设。导出不包含记忆、图片、音色、密钥和本机设置。</p>
+      <p className="ql-note">角色配置包含角色画图资料。合并导出还包含全局画图提示词与可分享设置。密钥和本机连接信息保留在本机。</p>
       <div className="qq-settings-actions">
-        <Button size="sm" variant="outline" onClick={() => download('roles')}>导出角色配置</Button>
-        <Button size="sm" variant="outline" onClick={() => download('presets')}>导出预设</Button>
-        <Button size="sm" variant="outline" onClick={() => download('all')}>合并导出配置</Button>
+        <Button size="sm" variant="outline" disabled={exporting} onClick={() => void download('roles')}>导出角色配置</Button>
+        <Button size="sm" variant="outline" disabled={exporting} onClick={() => void download('presets')}>导出预设</Button>
+        <Button size="sm" variant="outline" disabled={exporting} onClick={() => void download('all')}>合并导出配置</Button>
       </div>
     </section>
     {error && <p role="alert" className="ql-warn">{error}</p>}

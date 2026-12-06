@@ -16,10 +16,6 @@ export const STAGE_GRACE_MS = 5000
 export const PROACTIVITY_LEVELS = [0, 1, 2] as const
 export type Proactivity = (typeof PROACTIVITY_LEVELS)[number]
 
-export function isProactivity(value: unknown): value is Proactivity {
-  return value === 0 || value === 1 || value === 2
-}
-
 /** 设置文件和 dsh-qqbot 角色卡里档位的写法，按档位序号排列。 */
 export const PROACTIVITY_KEYS = ['follow', 'situational', 'high'] as const
 export type ProactivityKey = (typeof PROACTIVITY_KEYS)[number]

@@ -77,3 +77,5 @@ export interface HardwareLimits {
     readonly maxPosition: number;
     readonly maxSpeed: number;
 }
+/** Preserve user settings on disk. The current D0 report applies to this connection only. */
+export declare function effectiveMotion(config: MotionConfig, hardware?: HardwareLimits): MotionConfig | undefined;

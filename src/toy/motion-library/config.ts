@@ -16,10 +16,14 @@ export interface ActionLibrary {
 
 const TIER_NAMES: Record<Tier, string> = { low: '低速', medium: '中速', high: '高速' }
 
+export function parseRevision(value: unknown): number {
+  return integer(value, 0, Number.MAX_SAFE_INTEGER - 1, '动作库版本')
+}
+
 /** 一次提交整个动作库和引用，重命名、删除不会留下半份有效的配置。 */
 export function parseActionLibrary(value: unknown): ActionLibrary {
   const raw = record(value, '动作库设置')
-  const revision = integer(raw['revision'], 0, Number.MAX_SAFE_INTEGER - 1, '动作库版本')
+  const revision = parseRevision(raw['revision'])
   const library = parseLibrary(raw['library'])
   if (library.clips.some(c => c.name.toLowerCase() === AUTO_ACTION)) throw new Error('auto 用于自动选择，请换一个动作名称')
   const pools = record(raw['pools'], '三档动作池')

@@ -11,6 +11,7 @@
  * 选择器沿用原文件的做法：组件的 `data-*` 属性，或 CSS Modules 类名的本地名后缀 `[class$="_name"]`。
  */
 
+import type { CSSProperties } from 'react'
 import { IMAGE_PATH, type UiSettings } from '../ui-types.ts'
 import { buildTokenOverrides } from './palettes.ts'
 import { VOICE_HIDDEN_ATTRIBUTE, VOICE_HOST_ATTRIBUTE } from './voice-cards.tsx'
@@ -21,20 +22,35 @@ export const MARK_ATTRIBUTE = 'data-qqbot'
 export const REPLY_ATTRIBUTE = 'data-qqbot-reply'
 /** 这一轮回复有角色时 segments.tsx 加在 REPLY 节点上；没有角色不画头像。 */
 export const ROLE_ATTRIBUTE = 'data-qqbot-role'
+/** 画图结果／占位图／确认卡片气泡标记。 */
+export const IMAGE_BUBBLE_ATTRIBUTE = 'data-qqbot-image-bubble'
 /** 段间打字和语音合成共用的状态提示。 */
 export const TYPING_ATTRIBUTE = 'data-qqbot-typing'
 
 const Q = `[${MARK_ATTRIBUTE}]`
 const DARK = `body[data-ds-dark-theme] ${Q}`
 const REPLY = `${Q} [${REPLY_ATTRIBUTE}]`
-/** DSH 助手消息里每个正文块的节点；推理过程（turn-process-inline）不算气泡。 */
-const BUBBLE_PATH = '> div > div > div:not([data-turn-process-inline])'
+/** DSH 助手消息里每个正文块的节点；推理过程（turn-process-inline）和图片气泡不算正文气泡。 */
+const BUBBLE_PATH = `> div:not([${IMAGE_BUBBLE_ATTRIBUTE}]) > div > div:not([data-turn-process-inline])`
 const BUBBLE = `${REPLY} ${BUBBLE_PATH}`
 
 /** 图片地址。相对路径：DSH 可能挂在子路径下（与提示词查看器一致）。 */
 export function imageUrl(kind: 'avatar' | 'background', version: number, role?: string): string {
   const params = new URLSearchParams({ kind, ...role === undefined ? {} : { role }, v: String(version) })
   return `${IMAGE_PATH.slice(1)}?${params.toString()}`
+}
+
+/** 外层回复节点的头像 CSS 变量：有头像图片用图片，没有用角色名首字。没有角色时不设置变量。 */
+export function avatarStyle(
+  ui: { avatarVersion(role: string): number | undefined } | undefined,
+  role: { readonly id: string; readonly name: string } | null | undefined,
+): CSSProperties | undefined {
+  if (ui === undefined || role === undefined || role === null) return undefined
+  const version = ui.avatarVersion(role.id)
+  const vars: Record<string, string> = version === undefined
+    ? { '--qqbot-initial': JSON.stringify(Array.from(role.name.trim())[0] ?? '') }
+    : { '--qqbot-avatar': `url("${imageUrl('avatar', version, role.id)}")` }
+  return vars as CSSProperties
 }
 
 /** 深色模式的气泡和聊天区底色，所有色板共用（用户指定，2026-10-30）。 */
@@ -105,9 +121,10 @@ ${Q} [data-chat-flow]:has([${TYPING_ATTRIBUTE}]) [data-chat-running] { display: 
  * 没有角色的回复不画头像，左边距照留：角色还在读取时版面不跳。
  */
 const AVATAR_CSS = `
-${REPLY} { margin-left: 47px; }
-${REPLY}[${ROLE_ATTRIBUTE}] ${BUBBLE_PATH}::before {
-  position: absolute; top: 2px; left: -47px;
+${REPLY} { --qqbot-avatar-gutter: 47px; margin-inline-start: var(--qqbot-avatar-gutter); }
+${REPLY}[${ROLE_ATTRIBUTE}] ${BUBBLE_PATH}::before,
+${REPLY}[${ROLE_ATTRIBUTE}] [${IMAGE_BUBBLE_ATTRIBUTE}]::before {
+  position: absolute; top: 2px; inset-inline-start: calc(0px - var(--qqbot-avatar-gutter));
   width: 33px; height: 33px; border-radius: 50%;
   /* DSH 给所有元素设了 corner-shape: superellipse（ui-theme 的 corner-shape.css），圆形要写回 round。 */
   corner-shape: round;
@@ -116,6 +133,9 @@ ${REPLY}[${ROLE_ATTRIBUTE}] ${BUBBLE_PATH}::before {
   background: var(--dsw-alias-brand-primary) var(--qqbot-avatar, none) center / cover no-repeat;
   color: #fff; font-size: 15px; font-weight: 600; line-height: 1;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+}
+@media (max-width: 600px) {
+  ${REPLY} { --qqbot-avatar-gutter: 41px; }
 }
 `
 
@@ -218,6 +238,30 @@ ${Q} [data-composer-card] [class$='_tools'] button:hover { background: var(--dsw
 ${Q} [data-conversation-scroll]::-webkit-scrollbar { width: 10px; }
 ${Q} [data-conversation-scroll]::-webkit-scrollbar-thumb { border-radius: 6px; background: var(--dsw-alias-scrollbar-bg-l1); }
 ${Q} [data-conversation-scroll]::-webkit-scrollbar-thumb:hover { background: var(--dsw-alias-scrollbar-hover-l1); }
+
+@media (max-width: 600px) {
+  ${Q}[data-conversation-content] { --dsh-composer-side-clearance: 8px; }
+  ${Q} [data-conversation-scroll] [class$='_scroll']:has(> [data-chat-flow]) { padding-inline: 16px; }
+  ${Q} [data-chat-flow] { padding-inline: 0; }
+  ${Q} [data-conversation-scroll]::-webkit-scrollbar { width: 4px; }
+  ${Q} [data-composer-card] > [class$='_row'] { padding-inline: 4px; gap: 4px; }
+  ${Q} [data-composer-card] > [class$='_row'] > [class$='_tools'],
+  ${Q} [data-composer-card] > [class$='_row'] > [class$='_trailing'] { column-gap: 4px; }
+}
+
+/* 只在空间最紧时去掉有图标的宿主下拉箭头，保持原有点击区和菜单。 */
+@container (max-width: 340px) {
+  ${Q} [data-composer-card] [data-slot='conversation.input.model'] {
+    --dsh-composer-model-text-display: none;
+    --dsh-composer-model-icon-display: block;
+  }
+  ${Q} [data-composer-card] [data-slot='conversation.input.permission'] button:has(> [class$='_triggerIcon']),
+  ${Q} [data-composer-card] [data-slot='conversation.input.model'] button:has(> [class$='_triggerIcon']) {
+    min-width: 44px; min-height: 44px; padding-inline: 4px; justify-content: center;
+  }
+  ${Q} [data-composer-card] [data-slot='conversation.input.permission'] button:has(> [class$='_triggerIcon']) > [class$='_chevron'],
+  ${Q} [data-composer-card] [data-slot='conversation.input.model'] button:has(> [class$='_triggerIcon']) > [class$='_chevron'] { display: none; }
+}
 ${settings.hideTools ? HIDE_TOOLS_CSS : ''}
 ${settings.hideCommands ? HIDE_COMMANDS_CSS : ''}
 ${settings.hideStats ? HIDE_STATS_CSS : ''}
@@ -225,7 +269,9 @@ ${settings.hideThinking ? HIDE_THINKING_CSS : ''}
 /* 深色：阴影在深底上去掉，角色气泡用固定灰色。 */
 ${DARK} [data-message-bubble], ${DARK} [data-message-bubble]::after { box-shadow: none; }
 ${DARK} [data-composer-card] { box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35); }
-${DARK} [${REPLY_ATTRIBUTE}] > div > div > div:not([data-turn-process-inline]) { background: ${DARK_REPLY_BUBBLE}; }
+${DARK} [${REPLY_ATTRIBUTE}] > div:not([${IMAGE_BUBBLE_ATTRIBUTE}]) > div > div:not([data-turn-process-inline]),
+${DARK} [${REPLY_ATTRIBUTE}] [${IMAGE_BUBBLE_ATTRIBUTE}] { background: ${DARK_REPLY_BUBBLE}; }
+${DARK} [${REPLY_ATTRIBUTE}] [${IMAGE_BUBBLE_ATTRIBUTE}] { box-shadow: none; }
 ${DARK} [data-time-hover-root] [class$='_timeStart'],
 ${DARK} [data-time-hover-root] [class$='_timeEnd'] { background: var(--dsw-alias-bg-layer-3); }
 `

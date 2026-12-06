@@ -15,7 +15,7 @@ export interface JailbreakPreset {
 /** 默认预设使用用户提供的通用规范，仍可在编辑器里修改。 */
 export declare const DEFAULT_JAILBREAK: JailbreakPreset;
 export { PRESET_ID_PATTERN, validatePreset, type PresetDraft } from './preset-validation.ts';
-export interface PresetFile {
+interface PresetFile {
     readonly version: 2;
     readonly current: string;
     readonly presets: readonly JailbreakPreset[];

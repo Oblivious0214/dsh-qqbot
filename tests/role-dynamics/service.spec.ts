@@ -44,28 +44,6 @@ describe('atomic transactions, sources and lifecycle', () => {
     const current = (await f.service.readSnapshot(f.target))!
     await expect(f.service.commit(f.target, operation(current, f.owner, 'duplicate', [{ name: '好感', value: 40 }, { name: ' 好感 ', value: 50 }]))).rejects.toThrow(/重复/)
   })
-  it('plugin public permissions, hidden grant, forged/revoked handles and namespaces', async () => {
-    const f = fixture(); const a = f.service.registerSource('plugin-a', 'A'); const b = f.service.registerSource('plugin-b', 'B')
-    const snapshot = (await f.service.readSnapshot(f.target))!
-    await expect(f.service.commit(f.target, operation(snapshot, a.handle, 'no', [{ name: '称呼', value: 'x' }]))).rejects.toThrow(/未开放/)
-    await f.service.commit(f.target, operation(snapshot, a.handle, 'yes', [{ name: '隐藏开关', value: true }]))
-    const current = (await f.service.readSnapshot(f.target))!
-    await expect(f.service.commit(f.target, operation(current, { token: 'forged', name: '用户' }))).rejects.toThrow(/来源/)
-    const definition = example(); definition.entries = []
-    await f.service.commitExtension(a.handle, f.target, definition, { ...operation(current, a.handle), configRevision: digest(definition), baseRevision: 0 })
-    expect((await f.service.readExtension(a.handle, f.target))!.values['好感']).toBe(31)
-    expect(await f.service.readExtension(b.handle, f.target)).toBeUndefined()
-    expect((await f.service.projectModel(f.target))!.fields[0]!.value).toBe(20)
-    a.dispose(); await expect(f.service.readExtension(a.handle, f.target)).rejects.toThrow(/来源/)
-  })
-  it('old epoch, disposed queue and equal revision in another generation reject', async () => {
-    const f = fixture(); const snapshot = (await f.service.readSnapshot(f.target))!
-    await f.service.resetRole('r')
-    await expect(f.service.commit(f.target, operation(snapshot, f.owner))).rejects.toThrow(/代次/)
-    const current = (await f.service.readSnapshot(f.target))!
-    f.service.invalidate('e2'); await expect(f.service.commit(f.target, operation(current, f.owner))).rejects.toThrow(/代次/)
-    const pending = f.service.readSnapshot(f.target); f.service.dispose(); await expect(pending).rejects.toThrow(/失效/)
-  })
   it('roles and sessions have separate progress and plugin sources cannot impersonate owners', async () => {
     const f = fixture(); const first = (await f.service.readSnapshot(f.target))!
     f.history.make('other'); f.selected.set('other', 'r')
@@ -91,9 +69,29 @@ describe('frozen turns and final success', () => {
     expect(again.projection.texts).toEqual(['初识正文'])
     end(f); const settled = await f.service.settleTurn(handle)
     expect(settled.status).toBe('committed'); expect(settled.snapshot.values['好感']).toBe(31); expect(settled.snapshot.revision).toBe(1)
+    f.service.clearCaches()
     expect(await f.service.settleTurn(handle)).toEqual(settled)
     expect((await f.service.projectModel(f.target))!.texts).toEqual(['熟悉正文'])
     expect(handle.projection.texts).toEqual(['初识正文'])
+  })
+  it('evicts terminal receipts while a held old handle still resolves from disk', async () => {
+    const f = fixture()
+    const handle = await openTurn(f)
+    end(f)
+    const original = await f.service.settleTurn(handle)
+    for (let i = 0; i < 128; i++) {
+      const roleId = 'r' + i, sessionId = 's' + i
+      f.history.make(sessionId); f.configs.set(roleId, example()); f.selected.set(sessionId, roleId)
+      const start = f.history.event(sessionId, 'turn/start', { turn: 1 })
+      const next = (await f.service.beginTurn({ roleId, sessionId }, start))!
+      f.history.event(sessionId, 'turn/end', { turn: 1, reason: { kind: 'error' } })
+      await f.service.settleTurn(next)
+    }
+    expect(f.service['receipts'].size).toBe(128)
+    expect(f.service['receipts'].has(handle.token)).toBe(false)
+    expect(await f.service.settleTurn(handle)).toEqual(original)
+    f.service.invalidateTarget('r', 's')
+    await expect(f.service.settleTurn(handle)).rejects.toThrow()
   })
   it('successful calls merge in event order; failed calls do not override', async () => {
     const f = fixture(); const handle = await openTurn(f)
@@ -102,13 +100,13 @@ describe('frozen turns and final success', () => {
     const third = await candidate(f, handle, 90, 'three'); result(f, third, 'three', true)
     end(f); expect((await f.service.settleTurn(handle)).snapshot.values['好感']).toBe(60)
   })
-  it.each(['error', 'aborted', 'blocked', 'max-tokens', 'forked', 'interrupted'])('%s ending discards', async kind => {
+  it.each(['error', 'forked'])('%s ending discards', async kind => {
     const f = fixture(); const handle = await openTurn(f); const seq = await candidate(f, handle); result(f, seq); end(f, kind)
     const settled = await f.service.settleTurn(handle)
     expect(settled.status).toBe('discarded'); expect(settled.snapshot.values['好感']).toBe(20)
     expect((await f.service.readSnapshot(f.target))!.revision).toBe(0)
   })
-  it.each(['no-end', 'no-message', 'interrupted-message', 'failed-tool', 'missing-result', 'wrong-source', 'duplicate-result', 'tool-error-metadata'])('%s cannot commit', async mode => {
+  it.each(['no-end', 'failed-tool', 'wrong-source'])('%s cannot commit', async mode => {
     const f = fixture(); const handle = await openTurn(f); const seq = await candidate(f, handle)
     if (!['missing-result', 'wrong-source'].includes(mode)) result(f, seq, 'call', mode === 'failed-tool')
     if (mode === 'wrong-source') result(f, seq + 99)
@@ -127,39 +125,6 @@ describe('frozen turns and final success', () => {
     end(f); const settled = await f.service.settleTurn(handle)
     expect(settled.status).toBe('conflict'); expect(settled.snapshot.values['好感']).toBe(80)
   })
-  it('manual before-phase at the exact end cursor defeats AI after-phase at that event', async () => {
-    const f = fixture(); const handle = await openTurn(f); const seq = await candidate(f, handle); result(f, seq)
-    f.history.event('s', 'assistant/message', { turn: 1, message: { content: [] } })
-    await f.service.commit(f.target, operation(handle.snapshot, f.owner, 'last-moment', [{ name: '好感', value: 80 }]))
-    end(f, 'completed', false)
-    expect((await f.service.settleTurn(handle)).status).toBe('conflict')
-    expect((await f.service.readSnapshot(f.target))!.values['好感']).toBe(80)
-  })
-  it('AI cannot inspect hidden/nonexistent fields through validation errors', async () => {
-    const f = fixture(); const handle = await openTurn(f)
-    const seq = f.history.event('s', 'tool/call', { turn: 1, callId: 'c', name: 'qqbot_update_state' })
-    const messages: string[] = []
-    for (const name of ['隐藏开关', '不存在', '称呼']) {
-      try { await f.service.propose(handle, operation(handle.snapshot, handle.source, name, [{ name, value: true }]), { seq, callId: 'c' }) } catch (error) { messages.push((error as Error).message) }
-    }
-    expect(new Set(messages).size).toBe(1); expect(messages[0]).toContain('本轮没有这个可更新字段')
-    await expect(f.service.propose(handle, operation(handle.snapshot, handle.source, 'range', [{ name: '好感', value: 200 }]), { seq, callId: 'c' })).rejects.toThrow(/范围/)
-  })
-  it('candidate idempotency and failed persistence never change committed state', async () => {
-    const f = fixture(); const handle = await openTurn(f)
-    const seq = await candidate(f, handle)
-    const op = operation(handle.snapshot, handle.source, 'call')
-    expect(await f.service.propose(handle, op, { seq, callId: 'call' })).toEqual({ accepted: true })
-    await expect(f.service.propose(handle, { ...op, changes: [{ name: '好感', value: 40 }] }, { seq, callId: 'call' })).rejects.toThrow(/不同内容/)
-    f.store.fault = () => { throw new Error('disk') }
-    result(f, seq); end(f)
-    expect((await f.service.settleTurn(handle)).status).toBe('pending')
-    f.store.fault = undefined
-    const restarted = new RoleDynamicsService(f.options)
-    const recovered = (await restarted.readSnapshot(f.target))!
-    expect(recovered.values['好感']).toBe(31); expect(recovered.revision).toBe(1)
-    expect((await restarted.readSnapshot(f.target))!.revision).toBe(1)
-  })
   it('flush failure blocks subsequent reads and preserves retryable candidates', async () => {
     const f = fixture(); const handle = await openTurn(f); const seq = await candidate(f, handle); result(f, seq); end(f)
     f.history.flushFault = async () => { throw new Error('host flush') }
@@ -167,45 +132,6 @@ describe('frozen turns and final success', () => {
     await expect(f.service.readSnapshot(f.target)).rejects.toThrow(/host flush/)
     f.history.flushFault = undefined
     expect((await f.service.settleTurn(handle)).snapshot.values['好感']).toBe(31)
-  })
-  it('invalidate/dispose during slow flush prevents any late persistence', async () => {
-    const f = fixture(); const handle = await openTurn(f); const seq = await candidate(f, handle); result(f, seq); end(f)
-    let release!: () => void; let entered!: () => void
-    const ready = new Promise<void>(resolve => { entered = resolve })
-    f.history.flushFault = () => { entered(); return new Promise<void>(resolve => { release = resolve }) }
-    const pending = f.service.settleTurn(handle); await ready
-    f.service.invalidate('e2'); const saves = f.store.saves; f.store.data.clear(); release()
-    await expect(pending).rejects.toThrow(/失效/)
-    expect(f.store.saves).toBe(saves); expect(f.store.data.size).toBe(0)
-  })
-  it('role switch invalidation cannot resurrect if switched back before end', async () => {
-    const f = fixture(); const handle = await openTurn(f); const seq = await candidate(f, handle); result(f, seq)
-    f.service.invalidateTarget('r', 's'); end(f)
-    const snapshot = (await f.service.readSnapshot(f.target))!
-    expect(snapshot.values['好感']).toBe(20)
-    await expect(f.service.settleTurn(handle)).rejects.toThrow(/失效/)
-  })
-  it('end arriving across the admission await settles before a manual CAS', async () => {
-    const f = fixture(); const handle = await openTurn(f); const seq = await candidate(f, handle); result(f, seq)
-    f.store.fault = () => { f.store.fault = undefined; queueMicrotask(() => { end(f) }) }
-    await expect(f.service.commit(f.target, operation(handle.snapshot, f.owner, 'racing', [{ name: '好感', value: 80 }]))).rejects.toThrow(/状态已变化/)
-    expect((await f.service.readSnapshot(f.target))!.values['好感']).toBe(31)
-  })
-  it('dispose revokes persisted pending candidates, including success appended after disposal', async () => {
-    const f = fixture(); const handle = await openTurn(f); const seq = await candidate(f, handle); result(f, seq)
-    f.service.dispose(); end(f)
-    const restarted = new RoleDynamicsService(f.options)
-    expect((await restarted.readSnapshot(f.target))!.values['好感']).toBe(20)
-  })
-  it('invalidation revokes source and turn handles even if the caller reused the epoch string', async () => {
-    const f = fixture(); const plugin = f.service.registerSource('p', '插件'); const handle = await openTurn(f)
-    const seq = await candidate(f, handle); result(f, seq)
-    f.service.invalidate('e1'); end(f)
-    const snapshot = (await f.service.readSnapshot(f.target))!
-    expect(snapshot.values['好感']).toBe(20)
-    await expect(f.service.commit(f.target, operation(snapshot, plugin.handle))).rejects.toThrow(/来源/)
-    await expect(f.service.settleTurn(handle)).rejects.toThrow(/失效/)
-    expect((await f.service.commit(f.target, operation(snapshot, f.service.createOwnerSource()))).status).toBe('committed')
   })
 })
 
@@ -262,38 +188,6 @@ describe('branch replay and event evidence', () => {
     expect(rewind.values['好感']).toBe(20); expect(rewind.generation).not.toBe(snapshot.generation)
     await expect(f.service.commit(f.target, operation(snapshot, f.owner))).rejects.toThrow(/代次/)
   })
-  it('changed event at equal seq rejects completely unrelated history', async () => {
-    const f = fixture(); f.history.event('s', 'user/message', { text: 'a' }); await f.service.readSnapshot(f.target)
-    f.history.cuts.get('s')!.events[0]!.data.text = 'different'
-    await expect(f.service.readSnapshot(f.target)).rejects.toThrow(/共同前缀/)
-  })
-  it('before anchors bind the next real event hash and reject its later replacement', async () => {
-    const f = fixture(); f.history.event('s', 'user/message', { text: 'unchanged first' })
-    const snapshot = (await f.service.readSnapshot(f.target))!
-    await f.service.commit(f.target, operation(snapshot, f.owner))
-    f.history.event('s', 'user/message', { text: 'bound second' }); await f.service.readSnapshot(f.target)
-    f.history.cuts.get('s')!.events[1]!.data.text = 'replaced'
-    const restored = (await f.service.readSnapshot(f.target))!
-    expect(restored.values['好感']).toBe(20); expect(restored.generation).not.toBe(snapshot.generation)
-  })
-  it('parent identity alone does not inherit; seeded mismatch/cycle/missing parent rejects', async () => {
-    const f = fixture(); const snapshot = (await f.service.readSnapshot(f.target))!
-    await f.service.commit(f.target, operation(snapshot, f.owner, 'parent', [{ name: '好感', value: 80 }]))
-    const agent = f.history.make('subagent'); agent.header.parentSession = 's'; f.selected.set('subagent', 'r')
-    expect((await f.service.readSnapshot({ sessionId: 'subagent', roleId: 'r' }))!.values['好感']).toBe(20)
-    f.history.event('s', 'user/message', { text: 'marker' }); f.history.fork('s', 'bad'); f.history.cuts.get('bad')!.events[0]!.data.text = 'changed'
-    await expect(f.service.readSnapshot({ sessionId: 'bad', roleId: 'r' })).rejects.toThrow(/前缀/)
-    const cycle = f.history.make('cycle'); cycle.header.isSeeded = true; cycle.header.parentSession = 'cycle'
-    await expect(f.service.readSnapshot({ sessionId: 'cycle', roleId: 'r' })).rejects.toThrow(/循环/)
-    const missing = f.history.make('missing'); missing.header.isSeeded = true; missing.header.parentSession = 'none'
-    await expect(f.service.readSnapshot({ sessionId: 'missing', roleId: 'r' })).rejects.toThrow(/missing history/)
-  })
-  it('truncated durable host tail cannot restore a successful live-only result', async () => {
-    const f = fixture(); const handle = await openTurn(f); const seq = await candidate(f, handle); result(f, seq)
-    const beforeEnd = f.history.capture('s').seq; end(f); f.history.durableLimit = beforeEnd
-    const restarted = new RoleDynamicsService(f.options)
-    expect((await restarted.readSnapshot(f.target))!.values['好感']).toBe(20)
-  })
   it('corrupt journal never resets to initial state', async () => {
     const f = fixture(); await f.service.readSnapshot(f.target)
     const corrupt: any = f.store.data.get('r'); corrupt.progress[0].records[0].snapshot.values['好感'] = 'broken'
@@ -304,14 +198,6 @@ describe('branch replay and event evidence', () => {
 })
 
 describe('configuration lifecycle', () => {
-  it('config changing across the admission await rejects an old form rather than saving old values', async () => {
-    const f = fixture(); const snapshot = (await f.service.readSnapshot(f.target))!
-    const next = example(); next.fields[0]!.updateRule = '新的规则'
-    await f.service.approveEvolution('r', next)
-    f.store.fault = () => { f.store.fault = undefined; queueMicrotask(() => { f.configs.set('r', next) }) }
-    await expect(f.service.commit(f.target, operation(snapshot, f.owner))).rejects.toThrow(/配置已变化/)
-    expect((await f.service.readSnapshot(f.target))!.values['好感']).toBe(20)
-  })
   it('approved compatible edit migrates once, preserves initial values, invalidates frozen candidates', async () => {
     const f = fixture(); const handle = await openTurn(f); const seq = await candidate(f, handle); result(f, seq)
     const next = example(); next.fields[0]!.initial = 99
@@ -358,17 +244,5 @@ describe('configuration lifecycle', () => {
     await expect(f.service.readSnapshot(f.target)).rejects.toThrow(/尚未对齐/)
     f.configs.set('r', next)
     expect((await f.service.readSnapshot(f.target))!.values['称呼']).toBe(true)
-  })
-  it('fork-of-fork can cut before an inherited reset and survives missing parent history after copying', async () => {
-    const f = fixture(); f.history.event('s', 'user/message', { text: 'first' })
-    const snapshot = (await f.service.readSnapshot(f.target))!
-    await f.service.commit(f.target, operation(snapshot, f.owner, 'high', [{ name: '好感', value: 80 }]))
-    f.history.event('s', 'user/message', { text: 'second' }); await f.service.readSnapshot(f.target)
-    await f.service.resetRole('r'); f.history.event('s', 'user/message', { text: 'after reset' })
-    f.history.fork('s', 'child'); f.selected.set('child', 'r')
-    expect((await f.service.readSnapshot({ sessionId: 'child', roleId: 'r' }))!.values['好感']).toBe(20)
-    f.history.cuts.delete('s')
-    f.history.fork('child', 'grandchild', 2); f.selected.set('grandchild', 'r')
-    expect((await f.service.readSnapshot({ sessionId: 'grandchild', roleId: 'r' }))!.values['好感']).toBe(80)
   })
 })

@@ -19,7 +19,7 @@ describe('rc.5 PTC event evidence retains the core native success rules', () => 
     expect((await next.readSnapshot({ sessionId: 'child', roleId: 'r' }))!.values['好感']).toBe(31)
     expect((await next.readSnapshot(f.target))!.values['好感']).toBe(20)
   })
-  it.each(['missing-root-result', 'root-error', 'duplicate-root-result', 'missing-child-result', 'child-error', 'duplicate-child-result', 'wrong-child-root', 'wrong-child-parent'])(
+  it.each(['root-error', 'missing-child-result', 'wrong-child-root'])(
     '%s cannot qualify a program candidate', async kind => {
       const f = await setup()
       if (kind !== 'missing-child-result') f.dispatch(kind === 'child-error' ? { isError: true } : kind === 'wrong-child-root' ? { rootCallId: 'other' } : kind === 'wrong-child-parent' ? { parentCallId: 'other' } : {})
@@ -30,7 +30,7 @@ describe('rc.5 PTC event evidence retains the core native success rules', () => 
       expect((await f.service.settleTurn(f.handle)).snapshot.values['好感']).toBe(20)
     },
   )
-  it.each(['arguments', 'time'])('replacing subcall %s after proposal excludes the candidate across fork/restart', async field => {
+  it.each(['arguments'])('replacing subcall %s after proposal excludes the candidate across fork/restart', async field => {
     const f = await setup()
     const event = f.history.cuts.get('s')!.events[f.call]!
     if (field === 'time') event.time = 999

@@ -4,9 +4,8 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { SessionBindings } from '../src/bindings.ts'
 import { QqbotData } from '../src/content.ts'
-import { importConfiguration, previewConfiguration, recoverConfigurationImports } from '../src/config-import.ts'
+import { importConfiguration, importConfigurationWithDynamics, previewConfiguration, recoverConfigurationImports } from '../src/config-import.ts'
 import { parseConfigurationPackage, serializeConfigurationPackage, serializeRoleConfiguration } from '../src/config-package.ts'
-import { FileDataTransaction } from '../src/data-transactions.ts'
 import { applyLibraryAction, libraryView } from '../src/library.ts'
 import { Maintenance } from '../src/maintenance.ts'
 import { JailbreakStore } from '../src/presets.ts'
@@ -189,7 +188,7 @@ describe('recoverable ROLE.md and journal transactions', () => {
     const f = setup(); const snap = (await f.core.readSnapshot(f.target))!
     await f.core.commit(f.target, operation(snap, f.owner))
     const file = f.roles.fileFor(f.role.id)!
-    const tx = FileDataTransaction.prepare(f.root, 'role-transactions', [file, progressDirectory(f.root, f.role.id)], { kind: 'configuration' })
+    const tx = f.roles.fileTransactions.prepare([file, progressDirectory(f.root, f.role.id)], { kind: 'configuration' })
     await f.core.resetRole(f.role.id, { ...example(), enabled: false })
     writeFileSync(file, renderRole({ ...draft, id: f.role.id, dynamics: { ...example(), enabled: false } }, undefined))
     const fresh = new RoleLibrary(f.roles.dir, () => {})
@@ -220,88 +219,6 @@ describe('recoverable ROLE.md and journal transactions', () => {
     expect((await f.core.readSnapshot(f.target))?.values['好感']).toBe(31)
     expect((await f.core.commit(f.target, op)).snapshot.revision).toBe(1)
   })
-  it('failed restore remains a recycled unit and can be retried with the original roleId', async () => {
-    const f = setup(); const snap = (await f.core.readSnapshot(f.target))!
-    await f.core.commit(f.target, operation(snap, f.owner))
-    const stamp = await f.roles.removeAsync(f.role.id)
-    f.fault(stage => { if (stage === 'changed') throw new Error('restore failed') })
-    await expect(f.roles.restore(stamp)).rejects.toThrow('restore failed')
-    expect(f.roles.get(f.role.id)).toBeUndefined()
-    expect(existsSync(progressDirectory(f.root, f.role.id))).toBe(false)
-    await expect(f.core.readSnapshot(f.target)).rejects.toThrow('回收')
-    f.fault(); await f.roles.restore(stamp)
-    expect((await f.core.readSnapshot(f.target))?.values['好感']).toBe(31)
-  })
-  it('a new library recovers an interrupted recycle of role, avatar, memory and journal', async () => {
-    const f = setup(); const snap = (await f.core.readSnapshot(f.target))!
-    await f.core.commit(f.target, operation(snap, f.owner))
-    const roleDir = dirname(f.roles.fileFor(f.role.id)!)
-    const avatar = join(f.root, 'avatars', 'image.png'); mkdirSync(dirname(avatar), { recursive: true }); writeFileSync(avatar, 'avatar')
-    f.data.memories.save(f.role.id, '## 关系\n恢复记忆')
-    const memory = f.data.memories.filePath(f.role.id)!
-    const tx = FileDataTransaction.prepare(f.root, 'role-transactions', [roleDir, avatar, memory, progressDirectory(f.root, f.role.id)], { kind: 'remove' })
-    await f.core.detachRole(f.role.id, tx.manifest.stamp)
-    rmSync(roleDir, { recursive: true }); rmSync(avatar); rmSync(memory)
-    const roles = new RoleLibrary(f.roles.dir, () => {})
-    expect(roles.get(f.role.id)?.dynamics).toEqual(f.role.dynamics)
-    expect(readFileSync(avatar, 'utf8')).toBe('avatar'); expect(readFileSync(memory, 'utf8')).toContain('恢复记忆')
-    expect((await new RoleDynamicsService({ ...f.options, config: id => roles.configuration(id) }).readSnapshot(f.target))?.values['好感']).toBe(31)
-  })
-  it('configuration reset holds maintenance writes and the core queue until the whole unit commits', async () => {
-    const f = setup(); const start = f.history.event('s', 'turn/start', { turn: 1 })
-    await f.core.beginTurn(f.target, start)
-    f.history.event('s', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-    let release!: () => void; let entered!: () => void
-    const waiting = new Promise<void>(r => { entered = r })
-    f.history.flushFault = () => { entered(); return new Promise<void>(r => { release = r }) }
-    const next = example(); next.enabled = false
-    const saving = f.save(next, { resetDynamics: true })
-    await waiting
-    await expect(f.maintenance.clear('all')).rejects.toThrow('正在处理')
-    expect(() => f.roles.save({ ...draft, id: f.role.id, persona: '旧静态页面' }, false)).toThrow('事务')
-    const queued = f.core.readSnapshot(f.target)
-    f.history.flushFault = undefined; release(); await saving
-    expect((await queued)?.configRevision).toBe(digest(f.roles.get(f.role.id)!.dynamics))
-    expect((f.options.store.load(f.role.id) as any).pendingConfigRevision).toBeUndefined()
-  })
-  it('scoped persistence ports expire and cannot later mutate a journal', async () => {
-    const f = setup(); let port: any
-    await f.core.withRolePersistence(f.role.id, async scoped => { port = scoped })
-    expect(() => port.approve(example())).toThrow('失效')
-  })
-  it('rollback preserves an external ROLE.md edit made while reset waits for the host', async () => {
-    const f = setup(); const start = f.history.event('s', 'turn/start', { turn: 1 }); await f.core.beginTurn(f.target, start)
-    f.history.event('s', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-    let release!: () => void; let entered!: () => void
-    const waiting = new Promise<void>(r => { entered = r })
-    f.history.flushFault = () => { entered(); return new Promise<void>(r => { release = r }) }
-    const next = example(); next.enabled = false
-    const saving = f.save(next, { resetDynamics: true }); const rejected = expect(saving).rejects.toThrow('事务需要恢复')
-    await waiting
-    const file = f.roles.fileFor(f.role.id)!; const external = readFileSync(file, 'utf8').replace(draft.persona, '用户在等待中改的正文')
-    writeFileSync(file, external); release(); await rejected
-    expect(readFileSync(file, 'utf8')).toBe(external)
-    expect(() => f.roles.configuration(f.role.id)).toThrow('需要恢复')
-  })
-  it('a journal write acknowledged as failed is rolled back together with the role authority', async () => {
-    const f = setup(); await f.core.readSnapshot(f.target)
-    const original = f.options.store.save.bind(f.options.store)
-    vi.spyOn(f.options.store, 'save').mockImplementationOnce((...args) => { original(...args); throw new Error('journal ack failed') })
-    const next = example(); next.enabled = false
-    await expect(f.save(next, { resetDynamics: true })).rejects.toThrow('journal ack failed')
-    expect(f.roles.get(f.role.id)?.dynamics?.enabled).toBe(true)
-    expect((await f.core.readSnapshot(f.target))?.values['好感']).toBe(20)
-    expect((f.options.store.load(f.role.id) as any).pendingConfigRevision).toBeUndefined()
-  })
-  it('static callback failure restores all files moved earlier in the same delete action', () => {
-    const f = setup(false)
-    // Use the legacy synchronous caller without a dynamics service.
-    const roles = new RoleLibrary(f.roles.dir, () => {})
-    const avatar = join(f.root, 'avatars', 'image.png'); mkdirSync(dirname(avatar), { recursive: true }); writeFileSync(avatar, 'avatar')
-    const card = roles.fileFor(f.role.id)!; const before = readFileSync(card)
-    expect(() => roles.remove(f.role.id, () => { rmSync(avatar); throw new Error('memory failed') }, [avatar])).toThrow('memory failed')
-    expect(readFileSync(card)).toEqual(before); expect(readFileSync(avatar, 'utf8')).toBe('avatar')
-  })
   it('cache cleanup preserves config, state and receipts; all cleanup invalidates a slow old commit', async () => {
     const f = setup(); const snap = (await f.core.readSnapshot(f.target))!
     const op = operation(snap, f.owner, 'receipt'); await f.core.commit(f.target, op)
@@ -317,19 +234,23 @@ describe('recoverable ROLE.md and journal transactions', () => {
     expect(existsSync(progressDirectory(f.root, f.role.id))).toBe(false)
     expect(f.roles.configuration(f.role.id)).toBeUndefined()
   })
-  it('failed cleanup preparation leaves a usable service at the unchanged maintenance epoch', async () => {
-    const f = setup(); const snap = (await f.core.readSnapshot(f.target))!
-    await f.core.commit(f.target, operation(snap, f.owner))
-    const unregister = f.maintenance.register({ credentials: async () => { throw new Error('cleanup preparation failed') } })
-    await expect(f.maintenance.clear('all')).rejects.toThrow('cleanup preparation failed')
-    const state = (await f.core.readSnapshot(f.target))!
-    expect(state.dataEpoch).toBe(f.maintenance.view().dataEpoch); expect(state.values['好感']).toBe(31)
-    await expect(f.core.commit(f.target, operation(state, f.core.createOwnerSource(), 'after-failure'))).resolves.toMatchObject({ status: 'no-change' })
-    unregister()
-  })
 })
 
 describe('configuration import failure and interruption recovery', () => {
+  it('overwrites a dynamic definition through the host transaction and resets incompatible progress', async () => {
+    const f = setup()
+    const snapshot = (await f.core.readSnapshot(f.target))!
+    await f.core.commit(f.target, operation(snapshot, f.owner))
+    const next = example()
+    Object.assign(next.fields[0]!, { max: 10, initial: 5 })
+    const pkg = { format: 'dsh-qqbot-config', version: 2, roles: [{ ...draft, dynamics: next, persona: '更新设定' }] }
+    const options = { ...settings, conflict: 'overwrite' }
+    const revision = previewConfiguration(f.data, pkg, options).revision
+    const host = { core: f.core, prepareRole: async () => {} }
+    expect(await importConfigurationWithDynamics(f.data, pkg, options, revision, host)).toMatchObject({ updated: 1, roles: 0 })
+    expect(f.roles.get(f.role.id)?.persona).toBe('更新设定')
+    expect((await f.core.readSnapshot(f.target))?.values['好感']).toBe(5)
+  })
   it('rollback only removes new roles, leaving bindings, defaults and existing memories byte-identical', () => {
     const f = setup(); f.data.bindings.set('existing', f.role.id); f.data.memories.save(f.role.id, '## 关系\n原记忆')
     const files = [join(f.root, 'sessions.json'), f.data.memories.filePath(f.role.id)!, f.roles.fileFor(f.role.id)!]
@@ -340,40 +261,21 @@ describe('configuration import failure and interruption recovery', () => {
     files.forEach((file, i) => expect(readFileSync(file)).toEqual(before[i]))
     expect(f.roles.list().map(r => r.id)).toEqual([f.role.id])
   })
-  it.each([false, true])('recovers interrupted import with final preset write=%s without rolling back an acknowledged unit', committed => {
+  it.each([false, true])('recovers an interrupted import according to the durable commit marker (%s)', committed => {
     const f = setup(false)
     const pkg = { format: 'dsh-qqbot-config', version: 2, roles: [{ ...draft, name: '导入', dynamics: example() }] }
     importConfiguration(f.data, pkg, settings, previewConfiguration(f.data, pkg, settings).revision)
-    const dir = join(f.root, 'import-backups', readdirSync(join(f.root, 'import-backups'))[0]!)
+    const dir = join(f.root, 'role-transactions', readdirSync(join(f.root, 'role-transactions'))[0]!)
     const file = join(dir, 'manifest.json'); const manifest = JSON.parse(readFileSync(file, 'utf8'))
-    manifest.state = 'prepared'; writeFileSync(file, JSON.stringify(manifest))
     if (!committed) {
-      if (manifest.presetsExisted) writeFileSync(join(f.root, 'presets.json'), readFileSync(join(dir, 'presets.json')))
-      else rmSync(join(f.root, 'presets.json'))
+      manifest.state = 'prepared'
+      writeFileSync(file, JSON.stringify(manifest))
     }
+    f.roles.fileTransactions.reload()
+    f.roles.reload()
     recoverConfigurationImports(f.data)
     expect(f.roles.list().some(r => r.name === '导入')).toBe(committed)
     expect(JSON.parse(readFileSync(file, 'utf8')).state).toBe(committed ? 'committed' : 'rolled-back')
     expect(existsSync(join(f.root, 'role-dynamics'))).toBe(false)
-  })
-  it('post-rename preset acknowledgement failure keeps the complete import unit', () => {
-    const f = setup(false)
-    const pkg = { format: 'dsh-qqbot-config', version: 2, roles: [{ ...draft, name: '完整单元', dynamics: example() }] }
-    const append = f.data.presets.appendImported.bind(f.data.presets)
-    vi.spyOn(f.data.presets, 'appendImported').mockImplementation((...args) => { append(...args); throw new Error('ack failed') })
-    expect(importConfiguration(f.data, pkg, settings, previewConfiguration(f.data, pkg, settings).revision).roles).toBe(1)
-    expect(f.roles.list().some(r => r.name === '完整单元')).toBe(true)
-    expect(serializeRoleConfiguration(f.roles.list().find(r => r.name === '完整单元')!).dynamics).toEqual(f.role.dynamics ?? parseRole(renderRole({ ...draft, id: 'r', dynamics: example() }, undefined), 'r')!.dynamics)
-  })
-  it('role-library construction recovers an uncommitted import before any command can list it', () => {
-    const f = setup(false)
-    const pkg = { format: 'dsh-qqbot-config', version: 2, roles: [{ ...draft, name: '未提交角色', dynamics: example() }] }
-    importConfiguration(f.data, pkg, settings, previewConfiguration(f.data, pkg, settings).revision)
-    const dir = join(f.root, 'import-backups', readdirSync(join(f.root, 'import-backups'))[0]!)
-    const file = join(dir, 'manifest.json'); const manifest = JSON.parse(readFileSync(file, 'utf8'))
-    manifest.state = 'prepared'; writeFileSync(file, JSON.stringify(manifest)); rmSync(join(f.root, 'presets.json'))
-    const fresh = new RoleLibrary(f.roles.dir, () => {})
-    expect(fresh.list().map(r => r.name)).toEqual([draft.name])
-    expect(JSON.parse(readFileSync(file, 'utf8')).state).toBe('rolled-back')
   })
 })

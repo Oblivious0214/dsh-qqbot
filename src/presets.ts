@@ -31,7 +31,7 @@ export const DEFAULT_JAILBREAK: JailbreakPreset = {
 
 export { PRESET_ID_PATTERN, validatePreset, type PresetDraft } from './preset-validation.ts'
 import { validatePreset } from './preset-validation.ts'
-export interface PresetFile {
+interface PresetFile {
   readonly version: 2
   readonly current: string
   readonly presets: readonly JailbreakPreset[]

@@ -7,14 +7,17 @@ export declare function dshHome(): string;
 /** 本插件的数据目录：`<DSH_HOME>/qqbot`。 */
 export declare function dataDir(home?: string): string;
 export type Warn = (message: string) => void;
-/**
- * 读一个 JSON 文件。不存在时返回 undefined；读不了或格式错时警告，
- * 坏文件改名为 `.corrupt` 留给用户检查，下次写入从空状态开始。
- */
-export declare function readJson(file: string, warn: Warn): unknown;
+export declare const readGeneration: (file: string) => number;
+interface JsonRecovery {
+    restored?: string;
+    valid(value: unknown): boolean;
+    replacement(): unknown;
+}
+export declare function readJson(file: string, warn: Warn, recovery?: JsonRecovery): unknown;
 export declare function writeJson(file: string, value: unknown): void;
 /** 写到同目录的临时文件再改名，读者不会看到写了一半的文件。 */
 export declare function writeText(file: string, text: string): void;
 /** Windows 上目标文件被杀毒或编辑器短暂占用时 rename 会报 EPERM/EACCES/EBUSY，稍等重试几次。 */
 export declare function renameWithRetry(from: string, to: string): void;
 export declare function isRecord(value: unknown): value is Record<string, unknown>;
+export {};

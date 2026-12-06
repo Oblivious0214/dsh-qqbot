@@ -1,9 +1,13 @@
+import * as imageGeneration from './image-generation/index.ts'
 /**
  * dsh-qqbot host 层入口：提供 `ctx.qqbot` 登记服务、提示词查看器接口、角色/破限预设编辑接口、QQ 界面设置接口和语音接口。
  * 本插件不注册任何提示词，不写 agent-preset-registry 的设置；
  * 提示词由 qqbot 预设内的 dsh-qqbot/prompt 组装。
  */
 
+import { TransactionDomain } from './data-transactions.ts'
+import { acquireHostRoot } from './data-root-owner.ts'
+import { DATA_ROOT_BUSY, MAINTENANCE_PATH } from './maintenance-types.ts'
 import { join } from 'node:path'
 import { Context, Service } from '@deepseek-ai/cordis'
 import { SessionBindings } from './bindings.ts'
@@ -21,17 +25,19 @@ import * as viewer from './viewer.ts'
 import * as voice from './voice.ts'
 import * as toy from './toy/index.ts'
 import * as autoReply from './auto-reply/index.ts'
+import type { BackgroundReplies, BackgroundReplyHooks, BackgroundReplyHandle } from './auto-reply/background.ts'
 import * as maintenance from './maintenance.ts'
 import * as phone from './phone/index.ts'
 import * as update from './update.ts'
 import { MemeSource } from './meme-source.ts'
 import * as memeApi from './meme-api.ts'
 import type {} from '@deepseek-ai/dsh-host-webserver'
-import { DynamicsHost, recoverDynamicsSelections } from './role-dynamics/host.ts'
+import { DynamicsHost } from './role-dynamics/host.ts'
 import type { DynamicsPublic } from './role-dynamics/api-types.ts'
 import * as dynamicsApi from './role-dynamics/api.ts'
 
 export type { QqbotExtensionEntry, QqbotRegistry, QqbotRoleInfo, QqbotSession, QqbotText } from './registry.ts'
+export type { BackgroundReplyHandle, BackgroundReplyHooks } from './auto-reply/background.ts'
 export type { DynamicsPublic, DynamicsSource, PublicOperation, StateView } from './role-dynamics/api-types.ts'
 export type { Snapshot as DynamicsSnapshot, Target as DynamicsTarget } from './role-dynamics/contracts.ts'
 
@@ -46,6 +52,18 @@ declare module '@deepseek-ai/cordis' {
  * 是 cordis Service，所以方法里的 `this.ctx` 是调用方的 Context，登记时能记下来源插件。
  */
 export class QqbotService extends Service implements QqbotRegistry {
+  backgroundReplies: BackgroundReplies | undefined
+  openAutoReply(session: string, hooks: BackgroundReplyHooks): BackgroundReplyHandle {
+    if (!this.backgroundReplies) throw new Error('QQ Bot 自动接话组件未就绪。')
+    let release: (() => unknown) | undefined
+    const handle = this.backgroundReplies.open(session, {
+      ...hooks,
+      closed: reason => { void release?.(); hooks.closed(reason) },
+    })
+    try { release = this.ctx.effect(() => handle.dispose, 'qqbot: extension reply owner') }
+    catch (error) { handle.dispose(); throw error }
+    return handle
+  }
   readonly memes: MemeSource
   readonly store = new QqbotRegistryStore()
   readonly maintenance: maintenance.Maintenance
@@ -54,6 +72,7 @@ export class QqbotService extends Service implements QqbotRegistry {
   /** QQ 界面设置、角色头像和聊天背景，只给浏览器端显示用，不进提示词。 */
   readonly ui: ui.UiStore
   /** 语音引擎、音色和朗读设置。API key 不在这里，在 DSH 凭据库。 */
+  readonly speaker: voice.Speaker
   readonly voice: voice.VoiceStore
   /** 角色记忆整理的调度。会话由预设内的 memory-agent 登记。 */
   readonly memory: MemoryCoordinator
@@ -66,7 +85,7 @@ export class QqbotService extends Service implements QqbotRegistry {
    */
   lastPrompt = new WeakMap<object, string>()
 
-  constructor(ctx: Context) {
+  constructor(ctx: Context, domains?: { roles?: TransactionDomain; selections?: TransactionDomain }) {
     super(ctx, 'qqbot')
     this.memes = new MemeSource(() => {
       const web = ctx.get('webServer')
@@ -77,20 +96,24 @@ export class QqbotService extends Service implements QqbotRegistry {
     const dir = dataDir(dshHome())
     this.maintenance = new maintenance.Maintenance(dshHome(), warn)
     ctx.effect(() => () => this.maintenance.dispose(), 'qqbot: stop maintenance')
+    const roles = domains?.roles ?? new TransactionDomain(dir, 'role-transactions')
+    const selections = domains?.selections ?? new TransactionDomain(dir, 'selection-transactions')
     initializeDefaultConfiguration(dir, warn)
-    recoverDynamicsSelections(dir)
     this.ui = new ui.UiStore(dir, warn)
     this.voice = new voice.VoiceStore(dir, warn)
+    this.speaker = new voice.Speaker(this.voice, () => voice.keysForContext(ctx))
+    ctx.effect(() => () => this.speaker.clearCache(), 'qqbot: stop speaker')
     this.content = new QqbotData(
-      new RoleLibrary(join(dir, 'roles'), warn), SessionBindings.at(dir, warn), JailbreakStore.at(dir, warn), warn, MemoryStore.at(dir, warn),
+      new RoleLibrary(join(dir, 'roles'), warn, roles), SessionBindings.at(dir, warn), JailbreakStore.at(dir, warn), warn, MemoryStore.at(dir, warn),
     )
     this.memory = new MemoryCoordinator(this.content, warn, () => this.maintenance.active)
-    this.dynamicsHost = new DynamicsHost(ctx, dir, this.content, this.maintenance)
+    this.dynamicsHost = new DynamicsHost(ctx, dir, this.content, this.maintenance, selections)
     ctx.effect(() => () => this.dynamicsHost.dispose(), 'qqbot: dynamics stop')
     ctx.effect(() => this.maintenance.register({
       cache: () => { this.lastPrompt = new WeakMap(); this.lastDynamics = new WeakMap() },
       prepare: () => { this.memory.invalidate(); this.lastPrompt = new WeakMap(); this.lastDynamics = new WeakMap() },
       reload: () => {
+        roles.reload(); selections.reload()
         try { initializeDefaultConfiguration(dir, warn) } finally {
           this.content.roles.reload()
           this.content.bindings.reload()
@@ -116,7 +139,14 @@ export class QqbotService extends Service implements QqbotRegistry {
     return this.store.runtime(name, text, callerName(this.ctx))
   }
 
-  role(session: QqbotSession): QqbotRoleInfo | undefined {
+  speakRole(session: QqbotSession, text: string, signal?: AbortSignal) {
+    this.maintenance.assertAvailable()
+    if (!session?.id) throw new Error('请先选择 QQ Bot 对话')
+    return this.speaker.previewRole(this.content.roleFor(session)?.voice, text, signal)
+  }
+
+  role(session: QqbotSession, options?: { boundOnly?: boolean }): QqbotRoleInfo | undefined {
+    if (options?.boundOnly && typeof this.content.bindings.get(session.id) !== 'string') return undefined
     const role = this.content.roleFor(session)
     if (role === undefined) return undefined
     return {
@@ -147,16 +177,51 @@ function callerName(ctx: Context): string | undefined {
 export const name = 'qqbot'
 
 export function apply(ctx: Context): void {
-  ctx.plugin(QqbotService)
-  ctx.plugin(viewer)
-  ctx.plugin(library)
-  ctx.plugin(dynamicsApi)
-  ctx.plugin(ui)
-  ctx.plugin(voice)
-  ctx.plugin(toy)
-  ctx.plugin(autoReply)
-  ctx.plugin(maintenance)
-  ctx.plugin(phone)
-  ctx.plugin(update)
-  ctx.plugin(memeApi)
+  let release: (() => void) | undefined
+  try {
+    const profile = ctx.get('profileContext') as unknown as { name: string } | undefined
+    const root = dataDir()
+    release = acquireHostRoot(root, profile?.name ?? 'unknown', () => update.pendingInstall(root), error => ctx.logger.warn(error))
+  } catch (error) {
+    ctx.logger.warn('qqbot data root: %s', error)
+    return
+  }
+  if (!release) {
+    ctx.logger.warn(DATA_ROOT_BUSY)
+    ctx.inject(['connection'], scoped => scoped.effect(() => scoped.connection.fetch.register({
+      path: MAINTENANCE_PATH, methods: ['GET'], requestBody: 'buffered',
+      fetch: async () => Response.json({ code: 'DATA_ROOT_BUSY', message: DATA_ROOT_BUSY }, { status: 409 }),
+    }), 'qqbot: owner notice'))
+    return
+  }
+  const unlock = release
+  ctx.effect(function* () {
+    // Nested effects dispose in reverse order, after child plugins and pending writes drain.
+    const safeDispose = (dispose: () => void | Promise<void>) => () => {
+      const warn = (error: unknown) => { ctx.logger.warn('qqbot data root cleanup: %s', error) }
+      try { return dispose()?.catch(warn) } catch (error) { warn(error) }
+    }
+    yield safeDispose(unlock)
+    const root = dataDir()
+    let domains
+    try {
+      domains = { roles: new TransactionDomain(root, 'role-transactions'), selections: new TransactionDomain(root, 'selection-transactions') }
+    } catch (error) {
+      ctx.logger.warn('qqbot transaction recovery: %s', error)
+      return
+    }
+    yield safeDispose(ctx.plugin(QqbotService, domains).dispose)
+    yield safeDispose(ctx.plugin(imageGeneration).dispose)
+    yield safeDispose(ctx.plugin(viewer).dispose)
+    yield safeDispose(ctx.plugin(library).dispose)
+    yield safeDispose(ctx.plugin(dynamicsApi).dispose)
+    yield safeDispose(ctx.plugin(ui).dispose)
+    yield safeDispose(ctx.plugin(voice).dispose)
+    yield safeDispose(ctx.plugin(toy).dispose)
+    yield safeDispose(ctx.plugin(autoReply).dispose)
+    yield safeDispose(ctx.plugin(maintenance).dispose)
+    yield safeDispose(ctx.plugin(phone).dispose)
+    yield safeDispose(ctx.plugin(update).dispose)
+    yield safeDispose(ctx.plugin(memeApi).dispose)
+  }, 'qqbot: data root lifetime')
 }

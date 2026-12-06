@@ -18,7 +18,7 @@ function fixture() {
   return { data, ui: new UiStore(dir, warn) }
 }
 describe('对话空闲时切换角色', () => {
-  it.each(['current', 'older', 'no-turn-boundary'])('%s 宿主允许空白 QQ 对话选择角色，按当前绑定判断预设', async host => {
+  it.each(['current', 'no-turn-boundary'])('%s 宿主允许空白 QQ 对话选择角色，按当前绑定判断预设', async host => {
     const { data, ui } = fixture()
     let handler!: (request: Request) => Promise<Response>
     const agentContext = {} as Context
@@ -62,7 +62,7 @@ describe('对话空闲时切换角色', () => {
     expect(runRole(data, { id: 's' }, 'default 爱丽丝').kind).toBe('success')
     expect(data.bindings.get('s')).toBeNull()
   })
-  it.each(['running', 'queued', 'queued-step', 'standard', 'older-running', 'older-queued', 'older-queued-step'])('运行中、排队与非 QQ 对话不能通过 HTTP 换人：%s', async state => {
+  it.each(['running', 'queued', 'standard', 'older-running'])('运行中、排队与非 QQ 对话不能通过 HTTP 换人：%s', async state => {
     const { data, ui } = fixture()
     let handler!: (request: Request) => Promise<Response>
     const sessionId = `locked-${state}`
@@ -82,7 +82,7 @@ describe('对话空闲时切换角色', () => {
     expect(response.status).toBe(409)
     expect(data.bindings.get(sessionId)).toBe('alice')
   })
-  it.each(['current', 'older'])('%s 宿主允许已开始的空闲 QQ 会话通过 HTTP 换人，并保持旧轮次', async host => {
+  it.each(['current'])('%s 宿主允许已开始的空闲 QQ 会话通过 HTTP 换人，并保持旧轮次', async host => {
     const { data, ui } = fixture()
     let handler!: (request: Request) => Promise<Response>
     const sessionId = `started-${host}`

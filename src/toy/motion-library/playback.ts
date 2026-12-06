@@ -26,7 +26,7 @@ export class PresetPlayback {
   private readonly start: number
 
   /** clip 由调用方从动作池选定（见 selectAction）；intent 只提供范围和速度档。 */
-  constructor(intent: Intent, config: MotionConfig, clip: MotionClip, profile: MotionProfile, adjust: LiveAdjust = NO_ADJUST, cursor?: PlaybackCursor) {
+  constructor(intent: Intent, config: MotionConfig, clip: MotionClip, profile: MotionProfile, adjust: LiveAdjust = NO_ADJUST, cursor?: PlaybackCursor, originalTempo = false) {
     this.name = clip.name
     this.endMs = clip.points.at(-1)!.at
     this.looping = clip.playback === 'loop'
@@ -36,11 +36,11 @@ export class PresetPlayback {
     this.cap = adjust.speed === undefined ? budget.max : actual.speed
     try { this.start = Math.min(budget.nominal, tierBudget(config, 'low').nominal) }
     catch { this.start = budget.min }
-    const preview = previewPreset(clip, intent.tier, config, { tempo: 'tier', window: actual.bounds, maxDurationMs: 3600000 })
+    const preview = previewPreset(clip, intent.tier, config, { tempo: originalTempo ? 'original' : 'tier', window: actual.bounds, maxDurationMs: 3600000 })
     // 手调速度是绝对目标：按映射后轨迹的峰值整体调速，不再乘档位倍率。
     let peak = 0
     for (let i = 1; i < preview.legs.length; i++) peak = Math.max(peak, Math.abs(preview.legs[i]!.target - preview.legs[i - 1]!.target) * 1000 / preview.legs[i]!.durationMs)
-    const factor = adjust.speed === undefined || peak === 0 ? 1 : actual.speed / peak
+    const factor = originalTempo || adjust.speed === undefined || peak === 0 ? 1 : actual.speed / peak
     let from = preview.legs[0]!.target
     let sourceFrom = preview.legs[0]!.sourceAtMs
     for (const leg of preview.legs.slice(1)) {

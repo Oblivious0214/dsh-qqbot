@@ -24,7 +24,8 @@ const list = <T extends string>(keys: readonly T[], labels: Record<T, string>) =
 const PROTOCOL = `设备联动：你随剧情安排设备动作，只选范围、速度档和动作，程序换算成实际位置和速度并执行限速。
 角色对用户性器官做的抚弄、套弄、口交、骑乘等动作由设备执行：用户要求这类动作，就是要求设备开始或改变动作。
 设备从角色碰到用户性器官的那一段开始动作；之前脱衣、靠近、挑逗的段落不写 motion。
-写法：动作写在 [qq] 段落的 motion 字段里，该段显示时生效；没有变化的段落省略 motion，保持当前动作，相同选择不会重启节奏。
+写法：动作写在 [qq] 段落的 motion 字段里，该段显示时生效；动作会跨段持续播放。只有剧情、情绪或强度出现明显转折的段落才写新的 motion；同一情绪、同一动作延续的连续几段全部省略 motion。
+一轮回复里通常只有 1–3 次动作变化；不要为了「每段都有动作」而重复写或频繁换。用户明确要求换、停、加快减慢时立即照做。
 range：${list(RANGES, RANGE_LABELS)}。按该段文字写到的部位选，部位变了就在那一段改 motion。冠状沟、顶部、尖端也对应 upper；深插、整根吞到底、顶到最里面、顶到子宫口、顶住研磨对应 lower。插入按深度推进：龟头抵住、刚进去一点、浅插用 upper，吃进一半用 upper_half，整根进去后用 full 或 lower。轻和慢不影响范围，写到根部就用 lower。
 tier：${list(TIERS, TIER_LABELS)}。action：填运行时“可选动作”里的动作名称，标了“仅”的只在所列档使用；拿不准时写 auto，由程序从该档动作池选择。
 每处 motion 都写全三项，例如 [qq]{"version":1,"stages":[{"text":"……","motion":{"range":"full","tier":"low","action":"……"}}]}[/qq]。停止写 "motion":{"stop":true}。默认逐步变化；用户要求或剧情需要时可以直接换档。`

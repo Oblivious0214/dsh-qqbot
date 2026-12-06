@@ -15,18 +15,24 @@ import { type MotionConfig } from '../core/config.ts';
 import type { BurstSpeed } from '../api-types.ts';
 import { type Intent } from '../core/intent.ts';
 import { type LiveAdjust } from '../core/motion.ts';
-import type { Transport } from './transport.ts';
+import { type Transport } from './transport.ts';
 import type { ActionLibrary } from '../motion-library/config.ts';
+import type { MotionClip } from '../motion-library/library.ts';
 export type StopCause = 'user' | 'model' | 'timeout' | 'disconnected' | 'error' | 'stop-error' | 'complete' | 'burst-end' | 'aftercare-end';
 /** 用户在右栏发起、由程序直接驱动的动作；AI 的段落不能改写它。 */
-export type ProgramKind = 'manual' | 'burst' | 'aftercare' | 'standby';
+export type ProgramKind = 'manual' | 'burst' | 'aftercare' | 'standby' | 'extension';
 export interface Clock {
     now(): number;
     set(callback: () => void, ms: number): unknown;
     clear(handle: unknown): void;
 }
 export declare const realClock: Clock;
-export interface PlayerEvents {
+export type StopEvidence = 'local' | 'pending' | 'accepted' | 'failed' | 'timeout' | 'lost';
+interface PlayerEvents {
+    replayEnded?: () => void;
+    stopObserver?: () => (state: StopEvidence, detail?: string) => void;
+    mayMove?: () => boolean;
+    motionSent?: () => void;
     /** 播放已停止或发生停止请求错误；error / stop-error 携带具体错误。 */
     readonly onStop?: (cause: StopCause, error?: Error) => void;
     /** 在发送停止前取得失败回调，便于调用方绑定当时的会话，避免迟到错误归到新会话。 */
@@ -49,6 +55,9 @@ export declare class MotionPlayer {
     private remapPending;
     private replacement;
     get completed(): boolean;
+    get selectedName(): string | undefined;
+    private replayLoop;
+    replay(intent: Intent, recordedName?: string): void;
     get sourceCursor(): import("../motion-library/playback.ts").PlaybackCursor | undefined;
     private sameSelection;
     isCompletedSelection(intent: Intent): boolean;
@@ -86,6 +95,8 @@ export declare class MotionPlayer {
     /** pump 正在等上一次停止完成。 */
     private waiting;
     /** 上一次停止的 Promise；新的发包要等它完成。 */
+    private stopBlocked;
+    get motionBlocked(): boolean;
     private barrier;
     private watchdog;
     private deadline;
@@ -109,14 +120,14 @@ export declare class MotionPlayer {
      * @param intent 这一段的动作：选择、null（停止）或 undefined（不变），见 resolveStageIntents。
      * @param holdMs 到下一段预计还要多久；最后一段传 undefined，按自动停止设置计时。
      */
-    reveal(intent: Intent | null | undefined, holdMs: number | undefined): void;
+    reveal(intent: Intent | null | undefined, holdMs: number | undefined, recordedName?: string): void;
     /** 暂停：设备停下，选择和看门狗剩余时间保留，resume() 后从未知位置重新进入。 */
     pause(): void;
     resume(): void;
     /** 只读现有看门狗；显示代码不能重设安全超时。 */
     remainingMs(): number | undefined;
     /** 立即停止并清掉选择；模型停止保留用户暂停，后续选择等显式继续。 */
-    stop(cause: StopCause, error?: Error): void;
+    stop(cause: StopCause, error?: Error, sendStop?: boolean): void;
     dispose(): void;
     private setIntent;
     /** 建好当前选择的轨迹；暂停恢复时沿用原进度。出错时停止。 */
@@ -128,6 +139,8 @@ export declare class MotionPlayer {
     private idle;
     /** 本场快调。运行中的动作等当前一包走完后按新偏移接上；手动定位和温存不受影响。 */
     setAdjust(adjust: LiveAdjust): void;
+    /** 扩展轨迹沿用进入限速、升速和自动停止。外部坐标按当前行程截断。 */
+    playExtension(points: MotionClip['points'], loop: boolean): void;
     /** 手动定位：打断当前动作，慢速移到 position（已在总设置行程内）后停住。暂停中不执行。 */
     moveTo(position: number): void;
     /**
@@ -147,3 +160,4 @@ export declare class MotionPlayer {
     private clearWatchdog;
     private pump;
 }
+export {};

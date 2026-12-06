@@ -1,12 +1,13 @@
-import { mkdtempSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, writeFileSync, mkdirSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as qqbot from '../../src/index.ts'
 import { assembleParts, renderRuntime } from '../../src/prompt.ts'
 import { STATE_PATH, type ToyView } from '../../src/toy/api-types.ts'
 import { ToyHost, standaloneToyActive } from '../../src/toy/index.ts'
-import { defaultSettings } from '../../src/toy/settings.ts'
+import { defaultSettings, SettingsStore } from '../../src/toy/settings.ts'
+import * as storage from '../../src/toy/storage.ts'
 
 type Route = { path: string; fetch(request: Request): Promise<Response> }
 const cleanups: (() => Promise<unknown>)[] = []
@@ -34,23 +35,27 @@ async function mount(legacy = false) {
 }
 
 describe('single package linkage', () => {
-  it('starts enabled and unauthorized with both annotations hidden, including after full cleanup', () => {
+  it('defaults to visible actions and hidden countdown and writes a migration version on first save', () => {
     const dir = mkdtempSync(join(process.env['DSH_HOME']!, 'display-default-'))
+    const file = join(dir, 'settings.json')
     const host = new ToyHost(dir, () => {})
-    expect(host.settings.value).toMatchObject({ enabled: true, authorized: false, display: { actions: false, countdown: false } })
+    const defaults = { enabled: true, authorized: false, display: { actions: true, countdown: false } }
+    expect(host.settings.value).toMatchObject(defaults)
+    expect(existsSync(file)).toBe(false)
     host.apply({ action: 'module.enable', enabled: false })
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toMatchObject({ ...defaults, enabled: false, migrationVersion: 1 })
     expect(new ToyHost(dir, () => {}).settings.value.enabled).toBe(false)
     host.reset()
-    expect(host.settings.value).toMatchObject({ enabled: true, authorized: false, display: { actions: false, countdown: false } })
+    expect(host.settings.value).toMatchObject(defaults)
   })
 
   it.each([{ actions: false, countdown: true }, { actions: false, countdown: false }])('preserves independent annotation choices through enable transitions and reload: %j', display => {
     const dir = mkdtempSync(join(process.env['DSH_HOME']!, 'display-enable-'))
     const host = new ToyHost(dir, () => {})
     host.apply({ action: 'module.enable', enabled: true })
-    expect(host.settings.value.display).toEqual({ actions: false, countdown: false })
-    host.apply({ action: 'settings.save', settings: { ...host.settings.value, display } })
-    host.apply({ action: 'settings.save', settings: { ...host.settings.value, hotkey: 'Ctrl+KeyM' } })
+    expect(host.settings.value.display).toEqual({ actions: true, countdown: false })
+    host.settings.save({ ...host.settings.value, display })
+    host.settings.save({ ...host.settings.value, hotkey: 'Ctrl+KeyM' })
     host.apply({ action: 'module.enable', enabled: true })
     expect(host.settings.value.display).toEqual(display)
     expect(new ToyHost(dir, () => {}).settings.value.display).toEqual(display)
@@ -62,53 +67,83 @@ describe('single package linkage', () => {
     expect(host.view('s1').session?.attached).toBe(false)
   })
 
-  it('remembers the first settings introduction through toggles, stale forms and host reload', () => {
-    const dir = mkdtempSync(join(process.env['DSH_HOME']!, 'intro-'))
-    const host = new ToyHost(dir, () => {})
-    const initial = host.settings.value
-    expect(initial.deviceIntroSeen).toBeUndefined()
-    host.apply({ action: 'module.enable', enabled: false })
-    expect(host.settings.value.deviceIntroSeen).toBeUndefined()
-    host.apply({ action: 'module.enable', enabled: true })
-    expect(host.settings.value.deviceIntroSeen).toBeUndefined()
-    expect(host.openPromotion().showDeviceIntro).toBe(true)
-    expect(host.settings.value.deviceIntroSeen).toBe(true)
-    host.apply({ action: 'settings.save', settings: initial })
-    host.apply({ action: 'module.enable', enabled: false })
-    expect(new ToyHost(dir, () => {}).settings.value.deviceIntroSeen).toBe(true)
-    expect(host.settings.value.authorized).toBe(false)
+  it('migrates enabled and authorized files once, including absent and partial display settings', () => {
+    for (const display of [{ actions: false, countdown: true }, { actions: true, countdown: true }, { countdown: true }, undefined]) {
+      const dir = mkdtempSync(join(process.env['DSH_HOME']!, 'display-migrate-'))
+      const file = join(dir, 'settings.json')
+      const persisted = () => JSON.parse(readFileSync(file, 'utf8'))
+      writeFileSync(file, JSON.stringify({ ...defaultSettings(), enabled: true, authorized: true, display }))
+      const host = new ToyHost(dir, () => {})
+      const migrated = { actions: true, countdown: display?.countdown ?? false }
+      expect(host.settings.value.display).toEqual(migrated)
+      expect(persisted()).toMatchObject({ migrationVersion: 1, display: migrated })
+
+      const { motion, behavior, hotkey } = host.settings.value
+      const { controlEpoch, settingsRevision } = host.view()
+      const hidden = { ...migrated, actions: false }
+      host.apply({ action: 'settings.save', settings: { motion, behavior, hotkey, display: hidden },
+        expectedControlEpoch: controlEpoch, expectedSettingsRevision: settingsRevision })
+      expect(persisted()).toMatchObject({ migrationVersion: 1, display: hidden })
+      expect(new ToyHost(dir, () => {}).settings.value.display).toEqual(hidden)
+    }
   })
 
-  it('authorization does not consume the settings introduction', () => {
-    const dir = mkdtempSync(join(process.env['DSH_HOME']!, 'intro-consent-'))
-    const host = new ToyHost(dir, () => {})
-    host.apply({ action: 'settings.save', settings: { ...host.settings.value, authorized: true } })
-    expect(new ToyHost(dir, () => {}).settings.value.deviceIntroSeen).toBeUndefined()
-    expect(host.openPromotion().showDeviceIntro).toBe(true)
-    expect(new ToyHost(dir, () => {}).settings.value.deviceIntroSeen).toBe(true)
-    host.apply({ action: 'settings.save', settings: { ...host.settings.value, authorized: false, deviceIntroSeen: false } })
-    expect(host.settings.value.deviceIntroSeen).toBe(true)
+  it('marks other legacy files as migrated without changing the display preference on later enable or grant', () => {
+    const hidden = { actions: false, countdown: true }
+    for (const [enabled, authorized, display] of [
+      [false, true, hidden], [true, false, hidden], [false, false, undefined], [undefined, true, hidden],
+    ] as const) {
+      const dir = mkdtempSync(join(process.env['DSH_HOME']!, 'display-preserve-'))
+      const file = join(dir, 'settings.json')
+      const persisted = () => JSON.parse(readFileSync(file, 'utf8'))
+      writeFileSync(file, JSON.stringify({ ...defaultSettings(), enabled, authorized, display }))
+      const host = new ToyHost(dir, () => {})
+      expect(host.settings.value.display).toEqual(display)
+      expect(persisted()).toMatchObject({ migrationVersion: 1 })
+
+      host.apply({ action: 'module.enable', enabled: true })
+      host.apply({ action: 'authorization.revoke' })
+      const { controlEpoch, settingsRevision } = host.view()
+      const { motion, hotkey } = host.settings.value
+      host.apply({ action: 'authorization.grant', settings: { motion, hotkey },
+        expectedControlEpoch: controlEpoch, expectedSettingsRevision: settingsRevision })
+      expect(persisted()).toMatchObject({ enabled: true, authorized: true, migrationVersion: 1 })
+      expect(new ToyHost(dir, () => {}).settings.value.display).toEqual(display)
+    }
   })
 
-  it('waits for the old standalone fiber to finish unloading before claiming its slots', () => {
-    const entry = { options: { name: 'dsh-toy-buttplug' }, disabled: true }
-    expect(standaloneToyActive([entry])).toBe(false)
-    expect(standaloneToyActive([{ ...entry, fiber: { state: 2 } }])).toBe(true)
-    expect(standaloneToyActive([{ ...entry, fiber: { state: 5 } }])).toBe(true)
-    expect(standaloneToyActive([{ ...entry, fiber: { state: 4 } }])).toBe(false)
-    expect(standaloneToyActive([{ ...entry, disabled: false }])).toBe(true)
+  it('keeps a readable legacy file in place and retries when the migration write fails', () => {
+    const dir = mkdtempSync(join(process.env['DSH_HOME']!, 'display-retry-'))
+    const file = join(dir, 'settings.json')
+    const old = JSON.stringify({ ...defaultSettings(), enabled: true, authorized: true, display: { actions: false, countdown: true } })
+    writeFileSync(file, old)
+    const warn = vi.fn()
+    const writer = vi.spyOn(storage, 'writeJson').mockImplementationOnce(() => { throw new Error('模拟写盘失败') })
+    try {
+      const store = SettingsStore.at(dir, warn)
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('模拟写盘失败'))
+      expect(readFileSync(file, 'utf8')).toBe(old)
+      expect(readdirSync(dir)).toEqual(['settings.json'])
+      expect(store.value.authorized).toBe(false)
+      expect(() => store.save(defaultSettings())).toThrow('联动设置尚未就绪')
+      expect(store.retryRead()).toBe(true)
+      expect(store.value).toMatchObject({ authorized: true, display: { actions: true, countdown: true } })
+      expect(JSON.parse(readFileSync(file, 'utf8'))).toMatchObject({ migrationVersion: 1, display: { actions: true, countdown: true } })
+    } finally {
+      writer.mockRestore()
+    }
   })
+
   it('mounts with QQbot, preserves settings, disables independently and disposes with its parent', async () => {
     const dir = join(process.env['DSH_HOME']!, 'toy-buttplug')
     mkdirSync(dir, { recursive: true })
     const { enabled: _, ...oldSettings } = { ...defaultSettings(), authorized: true, behavior: '用户现有规则', hotkey: 'Ctrl+KeyM' }
     writeFileSync(join(dir, 'settings.json'), JSON.stringify(oldSettings))
-    const original = readFileSync(join(dir, 'settings.json'), 'utf8')
     const { root, routes, fiber, call, prompt } = await mount()
     expect((await call()).view.settings).toMatchObject({ enabled: true, authorized: true, behavior: '用户现有规则' })
-    expect(readFileSync(join(dir, 'settings.json'), 'utf8')).toBe(original)
+    expect(JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8'))).toMatchObject({ ...oldSettings, enabled: true, migrationVersion: 1 })
     expect(prompt().some(p => p.name === 'qqbot:ext:toy')).toBe(false)
-    await call({ action: 'session.attach', session: 's1', status: 'ready' })
+    await call({ action: 'session.attach', claim: 'test-claim', expectedRevision: (await call()).view.revision, expectedControlEpoch: (await call()).view.controlEpoch, session: 's1', status: 'ready' })
     expect(prompt().find(p => p.name === 'qqbot:ext:toy')?.text).toContain('用户现有规则')
     expect(renderRuntime(root.qqbot.store, { id: 's1' })).toContain('device:')
     const roleContent = root.qqbot.content
@@ -116,7 +151,7 @@ describe('single package linkage', () => {
     expect(root.qqbot.content).toBe(roleContent)
     expect(root.qqbot.store.snapshot().extensions).toEqual([])
     expect(renderRuntime(root.qqbot.store, { id: 's1' })).not.toContain('device:')
-    expect((await call({ action: 'session.attach', session: 's1', status: 'ready' })).status).toBe(409)
+    expect((await call({ action: 'session.attach', claim: 'test-claim', expectedRevision: (await call()).view.revision, expectedControlEpoch: (await call()).view.controlEpoch, session: 's1', status: 'ready' })).status).toBe(409)
     await call({ action: 'settings.save', settings: { ...oldSettings, enabled: true } })
     expect((await call()).view.settings.enabled).toBe(false)
     await call({ action: 'module.enable', enabled: true })
@@ -132,29 +167,11 @@ describe('single package linkage', () => {
     await call({ action: 'module.enable', enabled: true })
     expect((await call()).view.conflict).toContain('旧的独立联动插件')
     expect(root.qqbot.store.snapshot().extensions).toEqual([])
-    expect((await call({ action: 'session.attach', session: 's1', status: 'ready' })).status).toBe(409)
+    expect((await call({ action: 'session.attach', claim: 'test-claim', expectedRevision: (await call()).view.revision, expectedControlEpoch: (await call()).view.controlEpoch, session: 's1', status: 'ready' })).status).toBe(409)
     expect(prompt().some(p => p.name === 'qqbot:ext:toy')).toBe(false)
     // 由用户在插件管理停用旧包；内置模块只读，不自行改配置。
     entry.disabled = true
     expect((await call()).view.conflict).toBeUndefined()
     expect(root.qqbot.store.snapshot().extensions.map(p => p.name)).toEqual(['toy'])
-  })
-
-  it('wakes every waiting page on disable and settles waits on abort or disposal', async () => {
-    const dir = mkdtempSync(join(process.env['DSH_HOME']!, 'watch-'))
-    const host = new ToyHost(dir, () => {})
-    const revision = host.view(undefined).revision!
-    const abort = new AbortController()
-    const waits = [host.watch(revision, abort.signal), host.watch(revision, abort.signal)]
-    host.apply({ action: 'module.enable', enabled: false })
-    await Promise.all(waits)
-    expect(new ToyHost(dir, () => {}).view(undefined).settings.enabled).toBe(false)
-    const cancelled = host.watch(host.view(undefined).revision!, abort.signal)
-    abort.abort()
-    await cancelled
-    const disposed = host.watch(host.view(undefined).revision!, new AbortController().signal)
-    host.dispose()
-    await disposed
-    expect(host.view(undefined).settings.enabled).toBe(false)
   })
 })

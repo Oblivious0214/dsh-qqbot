@@ -20,6 +20,7 @@ interface MemoryFile {
   /** 每次内容变化加一。整理开始时记下，写回时不同就说明期间被改过。 */
   readonly revision: number
   /** 会话 id → 已整理到第几轮（含）。 */
+  readonly attempts?: Readonly<Record<string, number>>
   readonly sessions: Readonly<Record<string, number>>
 }
 
@@ -55,8 +56,9 @@ export class MemoryStore {
   }
 
   /** 会话已整理到第几轮；没整理过时为 undefined。 */
-  consolidatedTurn(roleId: string, sessionId: string): number | undefined {
-    return this.load(roleId).sessions[sessionId]
+  consolidatedTurn(roleId: string, sessionId: string, includeAttempts = false): number | undefined {
+    const file = this.load(roleId)
+    return (includeAttempts ? file.attempts?.[sessionId] : undefined) ?? file.sessions[sessionId]
   }
 
   /** 用户手动修改。格式不对抛 MemoryFormatError；内容没变时不写盘。返回规范化后的文本。 */
@@ -74,10 +76,23 @@ export class MemoryStore {
   commitConsolidation(roleId: string, expectedRevision: number, sessionId: string, turn: number, text: string | undefined): boolean {
     const current = this.load(roleId)
     if (current.revision !== expectedRevision) return false
-    const sessions = Object.entries({ ...current.sessions, [sessionId]: turn }).slice(-SESSION_MARK_LIMIT)
+    const sessions = new Map(Object.entries(current.sessions))
+    const attempts = new Map(Object.entries(current.attempts ?? {}))
+    if (text === undefined) {
+      if (turn > (sessions.get(sessionId) ?? 0)) attempts.set(sessionId, Math.max(turn, attempts.get(sessionId) ?? 0))
+    } else {
+      sessions.set(sessionId, Math.max(turn, sessions.get(sessionId) ?? 0))
+      if ((attempts.get(sessionId) ?? 0) <= turn) attempts.delete(sessionId)
+    }
+    const ids = new Set([...sessions.keys(), ...attempts.keys()])
+    for (const id of ids) {
+      if (ids.size <= SESSION_MARK_LIMIT) break
+      if (id !== sessionId) { sessions.delete(id); attempts.delete(id); ids.delete(id) }
+    }
     const changed = text !== undefined && text !== current.text
     this.commit(roleId, {
-      ...current,
+      version: 1, text: current.text, revision: current.revision,
+      ...(attempts.size ? { attempts: Object.fromEntries(attempts) } : {}),
       ...changed ? { text, revision: current.revision + 1 } : {},
       sessions: Object.fromEntries(sessions),
     })
@@ -122,7 +137,9 @@ export class MemoryStore {
         }
       }
     }
-    return { version: 1, text, revision, sessions }
+    const attempts = Object.fromEntries(Object.entries(isRecord(raw['attempts']) ? raw['attempts'] : {}).filter(
+      (entry): entry is [string, number] => typeof entry[1] === 'number' && Number.isSafeInteger(entry[1]) && entry[1] > (sessions[entry[0]] ?? 0)))
+    return { version: 1, text, revision, sessions, attempts }
   }
 
   private commit(roleId: string, next: MemoryFile): void {

@@ -10,6 +10,7 @@ export interface ActionLibrary {
     /** 未单独配置时，温存沿用当前最低可用速度档的动作池。 */
     readonly aftercarePool?: PresetPool;
 }
+export declare function parseRevision(value: unknown): number;
 /** 一次提交整个动作库和引用，重命名、删除不会留下半份有效的配置。 */
 export declare function parseActionLibrary(value: unknown): ActionLibrary;
 /**

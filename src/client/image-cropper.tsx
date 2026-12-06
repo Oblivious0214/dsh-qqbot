@@ -46,7 +46,7 @@ function ratioOf(kind: ImageKind, choice: RatioChoice, imageRatio: number, curre
   return w! / h!
 }
 
-export interface ImageCropperProps {
+interface ImageCropperProps {
   readonly kind: ImageKind
   readonly file: File
   readonly busy: boolean

@@ -17,6 +17,7 @@ import * as memoryAgent from './memory-agent.ts'
 import * as roleCommand from './role-command.ts'
 import * as roleDynamics from './role-dynamics/agent.ts'
 import * as memeAgent from './meme-agent.ts'
+import * as imageAgent from './image-generation/tool.ts'
 
 export const name = 'qqbot-prompt'
 export const inject = ['systemPrompt', 'qqbot']
@@ -39,6 +40,7 @@ export interface PromptFeatures {
   readonly meme: boolean
   readonly memeTool?: string
   readonly dynamicsTool?: string
+  readonly imageTool?: string
 }
 
 const NO_FEATURES: PromptFeatures = { meme: false }
@@ -53,7 +55,7 @@ function sessionOf(context: AssembleContext): QqbotSession | undefined {
 function featuresOf(ctx: Context, context: AssembleContext): PromptFeatures {
   return { meme: context.toolSet !== undefined ? context.toolSet.view(context.scope).has(MEME_TOOL)
     : context.agent !== undefined && ctx.get('tools')?.get(MEME_TOOL, context.agent) !== undefined,
-  memeTool: memeAgent.toolDeclaration(ctx, context) }
+  memeTool: memeAgent.toolDeclaration(ctx, context), imageTool: imageAgent.toolDeclaration(context) }
 }
 
 /**
@@ -80,6 +82,7 @@ export function assembleParts(
     },
     { name: SECTION_NAME.FORMAT_VOICE, order: SECTION_ORDER.FORMAT_VOICE, text: VOICE_RULE },
     { name: SECTION_NAME.DYNAMICS_TOOL, order: SECTION_ORDER.DYNAMICS_TOOL, text: features.dynamicsTool ?? '' },
+    { name: SECTION_NAME.IMAGE_TOOL, order: SECTION_ORDER.IMAGE_TOOL, text: features.imageTool ?? '' },
     ...store.snapshot().extensions.map(entry => ({
       name: `${SECTION_NAME.EXT_PREFIX}${entry.name}`,
       order: SECTION_ORDER.EXT,
@@ -152,6 +155,7 @@ export function apply(ctx: Context): void {
   ctx.plugin(roleCommand)
   ctx.plugin(roleDynamics)
   ctx.plugin(memeAgent)
+  ctx.plugin(imageAgent)
 
   // 角色记忆的空闲和开新会话触发，只在 qqbot 会话里。
   ctx.plugin(memoryAgent)

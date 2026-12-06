@@ -1,8 +1,7 @@
-import type { ModelProjection, RoleDynamicsConfig, StateValue } from './types.ts'
+import type { ModelProjection, RoleDynamicsConfig } from './types.ts'
 import type { CommitResult, Operation, Snapshot, Target } from './contracts.ts'
 export const STATE_PATH = '/api/qqbot/role-state'
 export const LIBRARY_STATE_PATH = '/api/qqbot/role-state/library'
-export type StateChanges = { name: string; value: StateValue }[]
 export type PublicOperation = Omit<Operation, 'source'>
 export interface DynamicsSource {
   readSnapshot(target: Target): Promise<Snapshot | undefined>

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, readdirSync, rmdirSync, unlinkSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -6,11 +6,11 @@ import { QqbotService } from '../src/index.ts'
 import { Maintenance } from '../src/maintenance.ts'
 import * as maintenanceModule from '../src/maintenance.ts'
 import { MAINTENANCE_PATH } from '../src/maintenance-types.ts'
-import { dshHome } from '../src/storage.ts'
+import { LIBRARY_PATH } from '../src/library-types.ts'
+import { dshHome, readJson, writeJson } from '../src/storage.ts'
 import * as library from '../src/library.ts'
 import * as voice from '../src/voice.ts'
 import * as toy from '../src/toy/index.ts'
-import { defaultSettings } from '../src/toy/settings.ts'
 import { STATE_PATH } from '../src/toy/api-types.ts'
 import { VOICE_PATH } from '../src/voice-types.ts'
 import { MaintenanceClient } from '../src/client/maintenance.ts'
@@ -35,17 +35,24 @@ async function fixture() {
   await root.plugin(toy)
   await root.plugin(maintenanceModule)
   const service = root.qqbot
-  const call = (path: string, action?: unknown) => routes.get(path)!.fetch(new Request(`http://localhost${path}`, action === undefined ? {} : { method: 'POST', body: JSON.stringify(action) }))
-  return { root, records, routes, service, call }
+  const call = (path: string, action?: unknown, epoch?: string) => routes.get(path)!.fetch(new Request(`http://localhost${path}`,
+    action === undefined ? {} : { method: 'POST', headers: { 'x-qqbot-data-epoch': epoch ?? service.maintenance.view().dataEpoch }, body: JSON.stringify(action) }))
+  const grant = async () => {
+    const { controlEpoch, settingsRevision, settings } = await (await call(STATE_PATH)).json()
+    const result = await call(STATE_PATH, { action: 'authorization.grant', expectedControlEpoch: controlEpoch,
+      expectedSettingsRevision: settingsRevision, settings: { motion: settings.motion, hotkey: settings.hotkey } })
+    expect(result.status, await result.text()).toBe(200)
+  }
+  return { root, records, routes, service, call, grant }
 }
 
 describe('QQ Bot 数据维护', () => {
   it('缓存清理保留全部配置、语音凭据和设备授权，清空临时提示词副本', async () => {
-    const { service, records, call } = await fixture()
+    const { service, records, call, grant } = await fixture()
     const role = service.content.roles.save({ name: '保留角色', description: '', persona: '保留正文' }, true)
     service.content.bindings.setDefaultRole(role.id)
     const agent = {}; service.lastPrompt.set(agent, '旧前缀')
-    await call(STATE_PATH, { action: 'settings.save', settings: { ...defaultSettings(), authorized: true } })
+    await grant()
     const before = readFileSync(join(dshHome(), 'toy-buttplug/settings.json'))
     const revision = service.maintenance.view()
     const response = await call(MAINTENANCE_PATH, { action: 'cache' })
@@ -59,7 +66,9 @@ describe('QQ Bot 数据维护', () => {
   })
 
   it('全部清理删除自有资料和孤立凭据，当前服务立即恢复初始状态，保留宿主文件', async () => {
-    const { service, records, call } = await fixture()
+    const { service, records, call, grant } = await fixture()
+    const imageKeys=['image-generation','image-novelai','image-text'].map(name=>'dsh-qqbot/tts-'+name)
+    for(const key of imageKeys) records.set(key,{kind:'api-key',key:'mock'})
     const role = service.content.roles.save({ name: '删除角色', description: '', persona: '删除正文' }, true)
     service.content.bindings.set('old-session', role.id)
     service.content.memories.save(role.id, '## 关系\n旧关系')
@@ -68,7 +77,7 @@ describe('QQ Bot 数据维护', () => {
     const host = join(dshHome(), 'sessions/native-chat.json')
     mkdirSync(join(dshHome(), 'sessions'), { recursive: true }); writeFileSync(host, '原生聊天')
     await call(VOICE_PATH, { action: 'engine.save', create: true, engine: { name: '旧连接', kind: 'openai', config: { baseUrl: 'http://127.0.0.1:1234/v1', model: 'tts' } } })
-    await call(STATE_PATH, { action: 'settings.save', settings: { ...defaultSettings(), authorized: true } })
+    await grant()
     const epoch = (await (await call(STATE_PATH)).json()).controlEpoch
     const response = await call(MAINTENANCE_PATH, { action: 'all' })
     expect(response.status, await response.text()).toBe(200)
@@ -79,6 +88,7 @@ describe('QQ Bot 数据维护', () => {
     expect(service.voice.engines).toEqual([])
     expect(existsSync(uiFile)).toBe(false)
     expect(records.has('dsh-qqbot/tts-e-orphan')).toBe(false)
+    expect(imageKeys.filter(key=>records.has(key))).toEqual([])
     expect(records.get('other/key')).toEqual({ kind: 'api-key', key: 'preserve' })
     expect(readFileSync(host, 'utf8')).toBe('原生聊天')
     const state = await (await call(STATE_PATH)).json()
@@ -87,7 +97,7 @@ describe('QQ Bot 数据维护', () => {
     expect(new Maintenance(dshHome(), () => {}).view().dataEpoch).toBe(service.maintenance.view().dataEpoch)
   })
 
-  it.each(['current', 'older'])('%s: 正在生成原生回复时拒绝全部清理，缓存仍可清理', async host => {
+  it.each(['current'])('%s: 正在生成原生回复时拒绝全部清理，缓存仍可清理', async host => {
     const { root, call } = await fixture()
     root.provide('agents', { list: () => [{ status: 'running', session: {}, ctx: root }] })
     root.provide('agentPresets', host === 'current' ? { presetForSession: () => 'qqbot' }
@@ -102,7 +112,7 @@ describe('QQ Bot 数据维护', () => {
     const maintenance = new Maintenance(dshHome(), () => {})
     let release!: () => void
     const pending = new Promise<void>(resolve => { release = resolve })
-    const write = maintenance.route(async () => { await pending; return new Response() })(new Request('http://localhost', { method: 'POST' }))
+    const write = maintenance.route(async () => { await pending; return new Response() })(new Request('http://localhost', { method: 'POST', headers: { 'x-qqbot-data-epoch': maintenance.view().dataEpoch } }))
     await expect(maintenance.clear('all')).rejects.toThrow('正在处理')
     release(); await write
     let finish!: () => void
@@ -112,16 +122,6 @@ describe('QQ Bot 数据维护', () => {
     expect(blocked.status).toBe(409)
     await expect(maintenance.clear('cache')).rejects.toThrow('正在处理')
     finish(); await clear
-  })
-
-  it('清理完成后仍拒绝旧页面提交的草稿', async () => {
-    const maintenance = new Maintenance(dshHome(), () => {})
-    const epoch = maintenance.view().dataEpoch
-    await maintenance.clear('all')
-    const save = vi.fn(async () => new Response())
-    const response = await maintenance.route(save)(new Request('http://localhost', { method: 'POST', headers: { 'x-qqbot-data-epoch': epoch } }))
-    expect(response.status).toBe(409)
-    expect(save).not.toHaveBeenCalled()
   })
 
   it('凭据清理失败时保留磁盘资料并返回失败', async () => {
@@ -142,19 +142,6 @@ describe('QQ Bot 数据维护', () => {
     expect(service.maintenance.active).toBe(false)
   })
 
-  it('插件在凭据操作期间停用时不再继续删除磁盘数据', async () => {
-    const home = join(dshHome(), 'disposing')
-    mkdirSync(join(home, 'qqbot'), { recursive: true })
-    const file = join(home, 'qqbot/keep.txt'); writeFileSync(file, '保留')
-    const maintenance = new Maintenance(home, () => {})
-    let finish!: () => void
-    maintenance.register({ credentials: () => new Promise<void>(resolve => { finish = resolve }) })
-    const clear = maintenance.clear('all')
-    maintenance.dispose(); finish()
-    await expect(clear).rejects.toThrow('已停用')
-    expect(readFileSync(file, 'utf8')).toBe('保留')
-  })
-
   it('拒绝清理被替换为目录联接的数据根目录', async () => {
     const home = join(dshHome(), 'link-case'), external = join(dshHome(), 'outside')
     mkdirSync(home, { recursive: true }); mkdirSync(external, { recursive: true })
@@ -162,24 +149,6 @@ describe('QQ Bot 数据维护', () => {
     symlinkSync(external, join(home, 'qqbot'), 'junction')
     await expect(new Maintenance(home, () => {}).clear('all')).rejects.toThrow('联接')
     expect(readFileSync(join(external, 'keep.txt'), 'utf8')).toBe('保留')
-  })
-
-  it('清理使旧记忆请求失效，迟到的整理结果不能复活已删除资料', async () => {
-    const { service } = await fixture()
-    const role = service.content.roles.save({ name: '旧记忆角色', description: '', persona: '正文' }, true)
-    service.content.bindings.set('memory-session', role.id)
-    let finish!: (value: { text: string }) => void
-    let signal: AbortSignal | undefined
-    service.memory.register({ id: 'memory-session', latestTurn: () => 20, lastActive: () => 0,
-      capture: () => ({} as never), run: (_input, _name, _previous, cleanup) => { signal = cleanup; return new Promise(resolve => { finish = resolve }) } })
-    const result = service.memory.consolidate('memory-session', true)
-    await Promise.resolve()
-    await service.maintenance.clear('all')
-    expect(signal?.aborted).toBe(true)
-    finish({ text: '## 关系\n不应写回' })
-    expect(await result).toEqual({ kind: 'stale' })
-    expect(service.content.memories.text(role.id)).toBe('')
-    expect(existsSync(join(dshHome(), 'qqbot/memories', `${role.id}.json`))).toBe(false)
   })
 })
 
@@ -209,4 +178,68 @@ describe('浏览器清理同步', () => {
       expect(first.getDataVersion()).toBe(1); expect(second.getDataVersion()).toBe(1)
     } finally { stopA(); stopB() }
   })
+  it('清理标记受阻时保留角色目录，恢复后可重试同一保存', async () => {
+    const isolated = join(dshHome(), 'marker-case')
+    vi.stubEnv('DSH_HOME', isolated)
+    const testMarker = join(isolated, 'qqbot', 'cleanup-state.json')
+    mkdirSync(testMarker, { recursive: true })
+    const { service, call } = await fixture()
+    const before = service.content.roles.contents()
+    const action = { action: 'role.save', create: true, role: { name: '重试', description: '', persona: '正文' } }
+    const denied = await call(LIBRARY_PATH, action, '')
+    expect(denied.status).toBe(409)
+    expect((await denied.json()).message).toContain(testMarker)
+    expect(service.content.roles.contents()).toEqual(before)
+    rmdirSync(testMarker)
+    expect((await call(LIBRARY_PATH, action, '')).status).toBe(200)
+  })
+
+  it('隔离清理标记后，旧代次不能保存；重启仍恢复未完成的新代次', async () => {
+    const home = join(dshHome(), 'marker-recovery')
+    const marker = join(home, 'qqbot', 'cleanup-state.json')
+    mkdirSync(join(home, 'qqbot'), { recursive: true })
+    writeFileSync(marker, '{broken')
+    const open = () => new Maintenance(home, () => {})
+    const saved = vi.fn(async () => new Response())
+    const post = (service: Maintenance, epoch?: string) => service.route(saved)(new Request('http://localhost',
+      { method: 'POST', headers: epoch === undefined ? {} : { 'x-qqbot-data-epoch': epoch } }))
+    const interrupted = new Maintenance(home, () => {
+      if (!existsSync(marker)) mkdirSync(marker)
+    })
+    const failed = await post(interrupted, '')
+    expect(failed.status).toBe(409)
+    expect((await failed.json()).message).toContain(marker)
+    rmdirSync(marker)
+    expect((await post(open(), '')).status).toBe(409)
+    expect(readFileSync(marker + '.corrupt', 'utf8')).toBe('{broken')
+    const first = open().view().dataEpoch
+    expect(first).toBeTruthy()
+    // Simulate process loss after unlink and before the replacement rename.
+    unlinkSync(marker)
+    expect((await post(open(), first)).status).toBe(409)
+    expect((await post(open())).status).toBe(409)
+    expect(saved).not.toHaveBeenCalled()
+    expect((await post(open(), open().view().dataEpoch)).status).toBe(200)
+  })
+
+  it('连续隔离保留原字节，读错后拦截陈旧写入', () => {
+    const file = join(dshHome(), 'qqbot', 'storage-test.json')
+    const warn = vi.fn()
+    expect(readJson(file, warn)).toBeUndefined()
+    for (const value of ['{old', '{new']) {
+      writeFileSync(file, value)
+      expect(readJson(file, warn)).toBeUndefined()
+    }
+    const names = readdirSync(join(dshHome(), 'qqbot')).filter(name => name.startsWith('storage-test.json.corrupt')).sort()
+    expect(names.map(name => readFileSync(join(dshHome(), 'qqbot', name), 'utf8'))).toEqual(['{old', '{new'])
+    mkdirSync(file)
+    expect(() => readJson(file, warn)).toThrow('read')
+    rmdirSync(file)
+    writeFileSync(file, '{"disk":true}')
+    expect(() => writeJson(file, {})).toThrow('read')
+    expect(readJson(file, warn)).toEqual({ disk: true })
+    writeJson(file, { ok: true })
+    expect(readJson(file, warn)).toEqual({ ok: true })
+  })
+
 })

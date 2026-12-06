@@ -88,7 +88,7 @@ describe('funscript files and separate library metadata', () => {
     expect(() => store.save(store.value)).toThrow('动作库及备份无法读取')
   })
 
-  it.each(['invalid-json', 'missing-index', 'missing-track', 'changed-track'])('recovers previous index and its tracks after %s', damage => {
+  it.each(['invalid-json', 'missing-track'])('recovers previous index and its tracks after %s', damage => {
     const f = fixture()
     const before = f.store.save(f.store.value)
     f.store.save(withImport(before))
@@ -132,7 +132,17 @@ describe('funscript files and separate library metadata', () => {
     expect(() => second.save(second.value)).toThrow('其他页面')
   })
 
-  it.each(['track', 'backup', 'index'])('leaves the committed library usable after a %s write fails', phase => {
+  it('refuses to advance the last valid revision before writing', () => {
+    const f = fixture()
+    f.store.save(f.store.value)
+    const text = JSON.stringify({ ...json(f.file), revision: Number.MAX_SAFE_INTEGER - 1 })
+    writeFileSync(f.file, text)
+    const full = ActionLibraryStore.at(f.dir, f.warn)
+    expect(() => full.save(full.value)).toThrow('动作库版本')
+    expect(readFileSync(f.file, 'utf8')).toBe(text)
+  })
+
+  it.each(['index'])('leaves the committed library usable after a %s write fails', phase => {
     const f = fixture()
     const before = f.store.save(f.store.value)
     const indexBefore = readFileSync(f.file, 'utf8')

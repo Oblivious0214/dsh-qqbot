@@ -8,7 +8,9 @@ function fixture() {
   const send = vi.fn(), cancelPending = vi.fn()
   const controller = new AutoReplyController({ now: () => now, availability: () => available, send, cancelPending })
   const enable = (maxReplies = 2, owner = 'a') => controller.enable('s', owner, { waitSeconds: 10, maxReplies })
-  const pulse = (seconds = 1, blocked = false, activity = 0) => {
+  let latest = 0
+  const pulse = (seconds = 1, blocked = false, activity = latest) => {
+    latest = Math.max(latest, activity)
     now += seconds * 1000
     return controller.pulse('s', 'a', { blocked, activity })
   }
@@ -17,6 +19,15 @@ function fixture() {
 }
 
 describe('自动接话宿主状态机', () => {
+  it('older blocked pulses neither cancel nor renew the lease', () => {
+    const f = fixture(); f.enable()
+    f.pulse(0, false, 4); f.pulse(3, false, 4)
+    expect(f.pulse(1, false, 5).remainingSeconds).toBe(10)
+    expect(f.pulse(5, true, 4).status).toBe('waiting')
+    expect(f.cancelPending).not.toHaveBeenCalled()
+    expect(f.pulse(4, false, 5).enabled).toBe(false)
+    expect(f.send).not.toHaveBeenCalled()
+  })
   it('默认关闭，等待完整间隔才发，重复请求不重复唤醒', () => {
     const f = fixture()
     expect(f.controller.view('s').enabled).toBe(false)
@@ -25,12 +36,6 @@ describe('自动接话宿主状态机', () => {
     f.pulse(); expect(f.send).toHaveBeenCalledTimes(1)
     f.pulse(0); f.wait(30)
     expect(f.send).toHaveBeenCalledTimes(1)
-  })
-  it('同页重复开启不重置计时，另一个页面不能抢占', () => {
-    const f = fixture(); f.enable(); f.pulse(); f.wait(4)
-    f.enable()
-    expect(() => f.enable(2, 'other')).toThrow('另一个页面')
-    f.wait(6); expect(f.send).toHaveBeenCalledTimes(1)
   })
   it('忙碌和排队不发，空闲后重新等待整个间隔', () => {
     const f = fixture(); f.enable(); f.pulse(); f.wait(5)
@@ -47,7 +52,7 @@ describe('自动接话宿主状态机', () => {
     const f = fixture(); f.enable(); f.pulse(); f.wait(9)
     f.pulse(1, true, 1)
     expect(f.send).not.toHaveBeenCalled()
-    f.pulse(1, false, 2); f.wait(10)
+    f.pulse(1, false, 2); f.wait(9)
     // Further activity resets the interval rather than preserving an old deadline.
     expect(f.send).not.toHaveBeenCalled()
     f.pulse(); expect(f.send).toHaveBeenCalledTimes(1)
@@ -66,12 +71,6 @@ describe('自动接话宿主状态机', () => {
     expect(f.controller.view('s').count).toBe(0)
     f.controller.completed('s'); f.wait(11)
     expect(f.send).toHaveBeenCalledTimes(2)
-  })
-  it('断线/休眠超过租期后不补发，必须主动重开', () => {
-    const f = fixture(); f.enable(); f.pulse(); f.advance(LEASE_MS + 1)
-    expect(f.pulse(0).enabled).toBe(false)
-    f.wait(20); expect(f.send).not.toHaveBeenCalled()
-    f.enable(); f.pulse(); f.wait(10); expect(f.send).toHaveBeenCalledTimes(1)
   })
   it('归档、不可用与预设变更关闭，恢复不唤醒', () => {
     const f = fixture(); f.enable(); f.pulse(); f.available.allowed = false

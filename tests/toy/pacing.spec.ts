@@ -1,31 +1,25 @@
 import { describe, expect, it } from 'vitest'
 import { DEFAULT_PACING, pacingHold, parsePacing } from '../../src/toy/core/pacing.ts'
 
+import { typingDelay } from '../../src/pacing.ts'
+
 describe('motion pacing', () => {
-  it('holds a new motion for the full tempo regardless of text length', () => {
-    expect(pacingHold('好', true, DEFAULT_PACING)).toBe(5000)
-    expect(pacingHold('字'.repeat(500), true, DEFAULT_PACING)).toBe(5000)
-    expect(pacingHold('好', true, { seconds: 15 })).toBe(15000)
+  it('scales each typing speed, its jitter and cap, with a 300 ms lower bound', () => {
+    for (const [speed, cap] of [['fast', 2240], ['normal', 3200], ['slow', 4480]] as const) {
+      expect(pacingHold(typingDelay('字'.repeat(500), speed), false, DEFAULT_PACING)).toBe(cap)
+      for (const jitter of [0, 0.5, 1]) {
+        const base = typingDelay('四个汉字', speed, () => jitter)
+        expect(pacingHold(base, false, DEFAULT_PACING)).toBe(Math.max(300, Math.round(base * 0.8)))
+      }
+    }
+    expect(pacingHold(300, false, DEFAULT_PACING)).toBe(300)
+    expect(pacingHold(300, true, DEFAULT_PACING)).toBe(2500)
+    expect(pacingHold(4000, true, DEFAULT_PACING)).toBe(3200)
   })
 
-  it('holds a continuation only for reading time, at least 2 seconds and at most the tempo', () => {
-    expect(pacingHold('好', false, DEFAULT_PACING)).toBe(2000)
-    expect(pacingHold('字'.repeat(30), false, DEFAULT_PACING)).toBe(5000)
-    expect(pacingHold('字'.repeat(300), false, DEFAULT_PACING)).toBe(5000)
-    expect(pacingHold('one two three four five six seven eight nine', false, DEFAULT_PACING)).toBe(3000)
-    expect(pacingHold('好', false, { seconds: 1 })).toBe(1000)
-  })
-
-  it('defaults to 5 seconds and accepts custom seconds within the existing limits', () => {
-    expect(DEFAULT_PACING).toEqual({ seconds: 5 })
-    for (const seconds of [1, 7, 23, 120]) expect(parsePacing({ seconds })).toEqual({ seconds })
-  })
-
-  it('validates settings and treats the old min/max shape as default', () => {
-    expect(parsePacing({ seconds: 15 })).toEqual({ seconds: 15 })
-    expect(parsePacing({ min: 5, max: 20, speed: 143 })).toEqual({ seconds: 5 })
-    expect(parsePacing({})).toEqual({ seconds: 5 })
-    for (const seconds of [0, 121, 2.5, NaN, null, '8']) expect(() => parsePacing({ seconds })).toThrow('整数秒')
-    expect(() => parsePacing(null)).toThrow()
+  it('preserves explicit seconds and defaults older settings to 2.5 seconds', () => {
+    expect(parsePacing({ min: 5, max: 20 })).toEqual({ seconds: 2.5 })
+    for (const seconds of [1, 2.5, 5, 120]) expect(parsePacing({ seconds })).toEqual({ seconds })
+    for (const seconds of [0, 121, NaN, null, '8']) expect(() => parsePacing({ seconds })).toThrow()
   })
 })

@@ -4,7 +4,7 @@
  *
  * - 一台设备同一时间只驱动一个会话（owner）。在另一个会话里点"接入对话"时，先让原会话退出联动。
  * - qqbot 每显示一段，按这一段的 motion 开始、改变或停止（resolveStageIntents 的规则，逐段增量算）。
- * - 设备按 AI 动作运动时，段落按“段落间隔”停留（写了新动作的停满，接续段只停到读完）；AI 动作一直重复，持续多久由看门狗决定。
+ * - 联动段用下一段打字间隔的八成，只有切换有效动作才应用最少停留时间。
  * - 回复格式坏了（段落标 salvaged，或以 failed 结束）时立即停止；后续能独立解析的有效动作仍可执行。
  * - 暂停按钮和暂停快捷键：设备和文字一起停，"继续"按钮或恢复快捷键之后，设备从未知位置限速重新进入，文字接着走剩余时间。
  * - 可选安全词直接降低当前速度，下一条 AI 回复接管；急停仍用暂停按钮或快捷键。
@@ -14,22 +14,27 @@
  */
 
 import { DEFAULT_BURST, type BurstSettings, type ToyAction, type ToySessionView, type ToySettings, type ToyView } from '../api-types.ts'
-import { liveMotion, manualPosition, NO_ADJUST, type LiveAdjust, type LiveMotion } from '../core/motion.ts'
-import type { MotionConfig } from '../core/config.ts'
+import { liveMotion, manualPosition, NO_ADJUST, type LiveAdjust } from '../core/motion.ts'
+import { effectiveMotion, type MotionConfig } from '../core/config.ts'
 import { matchesHotkey, type KeyLike } from '../core/hotkey.ts'
 import { AUTO_ACTION, RANGE_LABELS, TIER_LABELS, reduceIntent, type Intent } from '../core/intent.ts'
-import { resolveStageIntents } from '../core/replies.ts'
 import type { DeviceStatus } from '../core/rules.ts'
-import type { ToyApi } from './api.ts'
-import { MotionPlayer, realClock, type Clock, type ProgramKind, type StopCause } from './player.ts'
-import type { Transport, TransportState } from './transport.ts'
-import { describeAction, type Annotate, type TailPlayback } from './stage-display.ts'
-import { readInterruptionHistory, writeInterruptionHistory } from './interruption-history.ts'
+import { stopStatus, criticalStop, EXPIRED_DETAIL, reentryDetail, RANGE_DETAIL, REPLACED_DETAIL, REVOKE_DETAIL } from './status.ts'
+import { ClaimConflict } from './api.ts'
+import { MotionPlayer, realClock, type StopCause } from './player.ts'
+import type { Transport } from './transport.ts'
+import { historicalStage, describeAction, type Annotate, type TailPlayback } from './stage-display.ts'
+import { readCriticalStops, readInterruptionHistory, writeCriticalStops, writeInterruptionHistory } from './interruption-history.ts'
 import { mergeActionLibrary, mergeSettings } from './settings-merge.ts'
 import type { ActionLibrary } from '../motion-library/config.ts'
 import { slowerSpeed } from '../core/safety-words.ts'
 import { DEFAULT_PACING, pacingHold, parsePacing, type MotionPacing } from '../core/pacing.ts'
+import { rememberStop } from './controller-stop-records.ts'
 import { SafetyWordInput } from './safety-word-input.ts'
+import type { TransportKind, ToyActivity, BurstPhase, ControllerOptions, StopRecord, ToySnapshot } from './controller-types.ts'
+import { type Run, messageOf, motionError, runKey } from './controller-reply-runs.ts'
+
+export type { TransportKind, ControllerOptions, StopRecord, ToySnapshot } from './controller-types.ts'
 
 /** dsh-qqbot 浏览器端服务 `qqbotSegments` 中用到的部分。按结构声明，不引用 dsh-qqbot 的代码。 */
 export interface SegmentStage {
@@ -39,87 +44,18 @@ export interface SegmentStage {
 }
 export type SegmentEndReason = 'complete' | 'interrupted' | 'failed' | 'closed'
 export interface SegmentHooks {
-  durations?(session: string, reply: string, stages: readonly SegmentStage[], index: number): number | undefined
+  durations?(session: string, reply: string, stages: readonly SegmentStage[], index: number): number | ((typingMs: number) => number) | undefined
+  started?(session: string, reply: string): void
+  adjusted?(session: string, reply: string, index: number, remainingMs: number): void
   revealed?(session: string, reply: string, index: number, stage: SegmentStage, holdMs: number | undefined): void
   ended?(session: string, reply: string, reason: SegmentEndReason): void
 }
 export interface QqbotSegments {
   annotate?: Annotate
   register(hooks: SegmentHooks): () => void
+  received?(session: string): ReadonlyMap<string, number>
   pause(session: string): () => void
 }
-
-export type TransportKind = Transport['kind']
-/** 浏览器本页的执行结果；不写入提示词或持久化设置。 */
-export type ToyActivity = 'waiting' | 'no-motion' | 'model-stop' | 'moving' | 'invalid' | 'timeout' | 'error'
-
-/** 右栏高潮／温存阶段，由程序驱动设备；期间 AI 回复只出字，不执行动作。 */
-export interface BurstPhase {
-  readonly kind: 'burst' | 'aftercare'
-}
-
-export interface ControllerOptions {
-  readonly api: ToyApi
-  readonly transport: (kind: TransportKind) => Transport
-  readonly kind: TransportKind
-  readonly clock?: Clock
-}
-
-export interface ToySnapshot {
-  readonly deviceConnected: boolean
-  readonly actionLibrary?: ActionLibrary
-  readonly enabled: boolean
-  readonly conflict: string
-  /** host 设置；还没读到时为 undefined。 */
-  readonly settings: ToySettings | undefined
-  readonly loadError: string
-  /** dsh-qqbot 的 host 端在场。 */
-  readonly qqbot: boolean
-  /** dsh-qqbot 的浏览器端时钟在场。没有它时段落动作不会执行。 */
-  readonly segments: boolean
-  readonly kind: TransportKind
-  readonly transport: TransportState
-  /** 正在驱动设备的会话。 */
-  readonly owner: string | undefined
-  readonly ownerView: ToySessionView | undefined
-  readonly paused: boolean
-  /** 设备正在按某个选择运动（暂停时为 false）。 */
-  readonly moving: boolean
-  readonly activity: ToyActivity
-  /** 最近一条给用户看的说明，例如"等不到下一段动作，已自动停止"。 */
-  readonly notice: string
-  readonly noticeSession: string | undefined
-  readonly syncWarning: string
-  readonly busy: boolean
-  /** 本场实际参数，切换接入会话或刷新页面后清空。 */
-  readonly adjust: LiveAdjust
-  /** 设备运动时的段落间隔，设置页和右栏共用。 */
-  readonly pacing: MotionPacing
-  readonly liveMotion: LiveMotion | undefined
-  readonly phase: BurstPhase | undefined
-  /** 播放器当前由谁驱动。 */
-  readonly mode: ProgramKind | 'ai'
-}
-
-interface Run {
-  /** 这条回复开始时本会话的选择。 */
-  readonly start: Intent | null
-  current: Intent | null
-  lastIndex: number
-}
-
-const messageOf = (error: unknown) => error instanceof Error ? error.message : String(error)
-const motionError = (error: unknown): string => {
-  const detail = messageOf(error)
-  if (detail === 'motion 须为对象') return '动作内容不是可解析的动作结构'
-  if (detail === 'motion.range 无效') return '动作范围不受支持'
-  if (detail === 'motion.tier 无效') return '速度档位不受支持'
-  if (detail === 'motion.action 无效') return '动作类型不受支持'
-  if (detail.includes('首次启动或停止后')) return '首次启动或停止后，需要完整的范围、速度档位和动作类型'
-  if (detail.includes('motion 只接受')) return '动作含有不支持的字段，或把停止与运动参数混在一起'
-  return detail
-}
-const runKey = (session: string, reply: string) => `${session}\u0000${reply}`
 
 export class ToyController {
   private settings: ToySettings | undefined
@@ -129,6 +65,7 @@ export class ToyController {
   private epoch = 0
   private connectionAttempt = 0
   private controlEpoch: string | undefined
+  private watching: AbortController | undefined
   private readonly watchAbort = new AbortController()
   private qqbot = false
   private segments: QqbotSegments | undefined
@@ -136,6 +73,20 @@ export class ToyController {
   private transport: Transport
   private player: MotionPlayer
   private unsubscribe: () => void
+  private received = new Map<string, number>()
+  private transition: ToySnapshot['transition']
+  private movedSinceStop = false
+  private disconnecting = false
+  private textReleased = false
+  private takeoverPaused = false
+  private revokeFailed = false
+  private replacedSession: string | undefined
+  private pausedSession: string | undefined
+  private stoppingSession: string | undefined
+  private readonly stops = readCriticalStops()
+  private claimDeadline = 0
+  private claim: string | undefined
+  private pendingClaim: { session: string; claim: string } | undefined
   private owner: string | undefined
   private ownerView: ToySessionView | undefined
   private paused = false
@@ -144,7 +95,9 @@ export class ToyController {
   private previous: Intent | null = null
   private readonly runs = new Map<string, Run>()
   /** 本页解析结果的只读副本，不参与运动决策；保留结束后的标注。 */
-  private readonly annotations = new Map<string, Map<number, string>>()
+  private readonly annotations = new Map<string, Map<number, { label: string | undefined; intent: Intent | undefined; continued: boolean }>>()
+  private replayKey: string | undefined
+  private generating: string | undefined
   private lastStage: { key: string; index: number; tail: boolean; holdMs: number | undefined; interrupted?: boolean } | undefined
   private effective: MotionConfig | undefined
   private notice = ''
@@ -155,6 +108,8 @@ export class ToyController {
   private activity: ToyActivity = 'waiting'
   private busy = 0
   private draftGeneration = 0
+  private settingsRevision: number | undefined
+  private revokePending = false
   private viewRevision: number | undefined
   private readonly retiredControlEpochs = new Set<string>()
   get settingsDraftGeneration(): number { return this.draftGeneration }
@@ -163,6 +118,7 @@ export class ToyController {
   private queue: Promise<unknown> = Promise.resolve()
   private readonly listeners = new Set<() => void>()
   private snapshot: ToySnapshot | undefined
+  private extensionOwner: object | undefined
   private disposed = false
   private deviceConnected = false
   private recordingConnection = false
@@ -195,7 +151,8 @@ export class ToyController {
       ...this.actionLibrary === undefined ? {} : { actionLibrary: this.actionLibrary },
       kind: this.kind, transport: this.transport.state, owner: this.owner, ownerView: this.ownerView,
       paused: this.paused, moving: this.player.intent !== null && !this.player.paused,
-      activity: this.activity,
+      activity: this.activity, textReleased: this.textReleased, rangeUnavailable: Boolean(this.transport.state.hardware && !this.effective),
+      takeoverPaused: this.takeoverPaused, revokeFailed: this.revokeFailed, ...this.transition && { transition: this.transition }, stops: new Map(this.stops), pausedSession: this.pausedSession, replacedSession: this.replacedSession,
       notice: this.notice, noticeSession: this.noticeSession, syncWarning: this.syncWarning, busy: this.busy > 0,
       adjust: this.adjust, pacing: this.pacing, liveMotion: this.effective === undefined ? undefined : { ...liveMotion(this.player.intent, this.effective, this.adjust), speed: this.player.targetSpeed },
       phase: this.phase, mode: this.player.mode,
@@ -238,8 +195,8 @@ export class ToyController {
       const view = await this.options.api.get(this.owner)
       if (this.disposed || epoch !== this.epoch) return
       this.loadError = ''
-      if (!this.acceptView(view)) return
       if (this.owner !== undefined) this.acceptOwner(view.session)
+      if (!this.acceptView(view)) return
     } catch (error) {
       if (this.disposed || epoch !== this.epoch) return
       this.loadError = `读取设置失败：${messageOf(error)}`
@@ -271,12 +228,22 @@ export class ToyController {
     }).finally(() => { this.recordingConnection = false })
   }
 
-  /** Serialize the mutation itself, so each edit reads the last accepted snapshot. */
+  private settingsBaseline() {
+    if (!this.controlEpoch || this.settingsRevision === undefined) throw new Error('设置已变化，请刷新页面')
+    return { expectedControlEpoch: this.controlEpoch, expectedSettingsRevision: this.settingsRevision }
+  }
+
   async updateSettings(update: (latest: ToySettings) => ToySettings): Promise<void> {
     const epoch = this.epoch
+    const base = this.settings
+    if (!base) throw new Error('联动设置尚未就绪')
+    const baseline = this.settingsBaseline()
+    const edited = update(base)
     await this.post(() => {
-      if (this.disposed || epoch !== this.epoch || this.settings === undefined) throw new Error('设置已变化，请重新打开设置')
-      return { action: 'settings.save', settings: update(this.settings) }
+      if (this.disposed || epoch !== this.epoch || !this.settings || this.controlEpoch !== baseline.expectedControlEpoch)
+        throw new Error('设置已变化，请重新打开设置')
+      const { enabled, authorized, deviceIntroSeen, deviceConnected, ...settings } = mergeSettings(base, edited, this.settings, true)
+      return { action: 'settings.save', settings, ...this.settingsBaseline() }
     }, view => {
       if (!this.disposed && epoch === this.epoch) this.acceptView(view)
     })
@@ -284,11 +251,38 @@ export class ToyController {
     this.notify()
   }
 
-  /** Existing callers also submit only their changes, not a stale full snapshot. */
   async saveSettings(next: ToySettings): Promise<void> {
     const base = this.settings
     if (base === undefined) throw new Error('联动设置尚未就绪')
-    await this.updateSettings(latest => mergeSettings(base, next, latest))
+    await this.updateSettings(latest => mergeSettings(base, next, latest, true))
+  }
+
+  async grant(motion: ToySettings['motion'], hotkey: string, base: ToySettings): Promise<void> {
+    if (base !== this.settings || this.revokePending) throw new Error('设置已变化，请重新打开设置')
+    const action = { action: 'authorization.grant' as const, settings: { motion, hotkey }, ...this.settingsBaseline() }
+    const epoch = this.epoch
+    await this.post(() => {
+      if (epoch !== this.epoch || this.disposed || this.revokePending) throw new Error('设置已变化，请重新打开设置')
+      return action
+    }, view => { if (!this.disposed && this.epoch === epoch) this.acceptView(view) })
+    this.notify()
+  }
+
+  async revoke(): Promise<void> {
+    this.revokePending = true
+    this.draftGeneration++
+    this.quiesce('')
+    this.notify()
+    const view = await this.post({ action: 'authorization.revoke' }).catch(error => {
+      this.revokeFailed = true
+      this.report(REVOKE_DETAIL)
+      throw error
+    })
+    if (this.disposed) return
+    this.revokePending = false
+    this.revokeFailed = false
+    this.acceptView(view)
+    this.notify()
   }
 
   async saveActionLibrary(next: ActionLibrary, base = this.actionLibrary): Promise<void> {
@@ -331,6 +325,7 @@ export class ToyController {
 
   private quiesce(reason: string): void {
     this.epoch++
+    const claim = this.claim
     const session = this.owner
     const active = session !== undefined || this.transport.state.phase !== 'disconnected'
     const previousNotice = this.notice, previousSession = this.noticeSession
@@ -338,7 +333,7 @@ export class ToyController {
     this.transport.disconnect()
     if (active) this.report(reason, session)
     else this.say(previousNotice, previousSession)
-    if (session !== undefined) this.options.api.beacon({ action: 'session.detach', session })
+    if (session !== undefined) this.options.api.beacon({ action: 'session.detach', session, claim })
   }
 
   private acceptView(view: ToyView): boolean {
@@ -353,29 +348,47 @@ export class ToyController {
     }
     if (view.revision !== undefined) this.viewRevision = view.revision
     const reset = view.controlEpoch !== undefined && this.controlEpoch !== undefined && view.controlEpoch !== this.controlEpoch
+    this.settingsRevision = view.settingsRevision
     this.controlEpoch = view.controlEpoch
     this.conflict = view.conflict ?? ''
-    const reason = this.conflict !== '' ? `旧独立联动插件冲突：${this.conflict} 本页已停止并断开。`
-      : view.settings.enabled === false ? '联动总开关已关闭，本页已停止并断开；重新开启后需手动连接和接入。'
-        : !view.settings.authorized ? '联动授权已撤回，本页已停止并断开；重新授权后需手动连接和接入。'
+    const reason = this.conflict !== '' ? `旧独立联动插件冲突：${this.conflict} 本页已停止发送并断开。`
+      : view.settings.enabled === false ? '联动总开关已关闭，本页已停止发送并断开；重新开启后需手动连接和接入。'
+        : !view.settings.authorized ? '联动授权已撤回，本页已停止发送并断开；重新授权后需手动连接和接入。'
           : reset ? '后台控制状态已重置，旧动作已停止并断开。可能是宿主重启或联动曾被关闭再开启；请手动连接并接入。' : ''
     if (reason !== '' && (reset || this.owner !== undefined || this.transport.state.phase !== 'disconnected')) {
       this.quiesce(reason)
     }
     this.actionLibrary = view.actionLibrary
-    this.accept(view.settings, view.qqbot)
+    if (view.claimProtocol !== 1 || this.settingsRevision === undefined || !this.controlEpoch) {
+      this.quiesce('设置已变化，请刷新页面')
+      this.loadError = '设置已变化，请刷新页面'
+      this.accept({ ...view.settings, enabled: false, authorized: false }, view.qqbot)
+    } else this.accept(view.settings, view.qqbot)
     return true
   }
 
-  /** 跨页面长轮询。失去同步时停止并断开，不自动恢复设备连接。 */
+  /** 跨页面长轮询。单次超时立即重新读取状态；连续两次超时或其他同步错误时停止并断开。 */
   async watch(): Promise<void> {
     const watch = this.options.api.watch
     if (watch === undefined) return
     let revision = -1
+    let consecutiveTimeouts = 0
     while (!this.disposed) {
       const epoch = this.epoch
+      const watching = new AbortController()
+      this.watching = watching
       try {
-        const view = await watch(revision, this.watchAbort.signal)
+        const claim = this.claim
+        const started = Date.now()
+        const view = await watch(revision, AbortSignal.any([watching.signal, this.watchAbort.signal]), this.owner, claim)
+        consecutiveTimeouts = 0
+        if (claim && claim === this.claim && view.session) {
+          if (Date.now() >= this.claimDeadline && this.owner && !(view.session.attached && view.session.ownerId !== this.ownerView?.ownerId)) {
+            this.transition = { session: this.owner, kind: 'expired' }
+            this.quiesce(EXPIRED_DETAIL)
+          }
+          else { this.acceptOwner(view.session); this.claimDeadline = started + 50000 }
+        }
         if (this.disposed) return
         if (epoch !== this.epoch) { revision = -1; continue }
         revision = view.revision ?? -1
@@ -384,8 +397,12 @@ export class ToyController {
         this.notify()
       } catch (error) {
         if (this.disposed) return
-        const detail = error instanceof Error && error.name === 'TimeoutError' ? '后台状态请求超过 25 秒未返回' : messageOf(error)
-        this.quiesce(`联动同步已中断：${detail}。本页已停止并断开；同步恢复后仍需手动连接和接入。`)
+        if (watching.signal.aborted) { revision = -1; continue }
+        const timedOut = error instanceof Error && error.name === 'TimeoutError'
+        consecutiveTimeouts = timedOut ? consecutiveTimeouts + 1 : 0
+        if (consecutiveTimeouts === 1) { revision = -1; continue }
+        const detail = timedOut ? '后台状态请求连续两次超时（约 50 秒）未返回' : messageOf(error)
+        this.quiesce(`联动同步已中断：${detail}。本页已停止发送并断开；同步恢复后仍需手动连接和接入。`)
         this.loadError = `联动同步已中断：${detail}。请检查 DSH 后台连接。`
         this.notify()
         await new Promise<void>(resolve => {
@@ -399,6 +416,7 @@ export class ToyController {
   }
 
   private accept(settings: ToySettings, qqbot: boolean): void {
+    if (!settings.authorized) this.revokeFailed = false
     if (this.settings?.authorized && !settings.authorized) this.draftGeneration++
     this.settings = settings
     this.rememberConnection()
@@ -406,12 +424,24 @@ export class ToyController {
     this.applyConfig()
   }
 
-  /** 控制层只执行已保存的用户限制；未来蓝牙的机内范围约束由设置层负责。 */
+  /** D0 限制只用于本次连接的规划。 */
   private applyConfig(): void {
     if (this.settings === undefined) return
-    const changed = this.effective !== undefined && JSON.stringify(this.effective) !== JSON.stringify(this.settings.motion)
+    const effective = effectiveMotion(this.settings.motion, this.transport.state.hardware)
+    if (!effective) {
+      if (this.effective) { this.effective = undefined; this.player.stop('error', new Error(RANGE_DETAIL)) }
+      return
+    }
+    const changed = this.effective !== undefined && JSON.stringify(this.effective) !== JSON.stringify(effective)
+    if (changed && this.player.mode !== 'ai') this.player.stop('user')
     const restarting = changed && this.player.intent !== null && !this.player.paused
-    this.effective = this.settings.motion
+    this.effective = effective
+    if (this.adjust.bounds && this.transport.state.hardware &&
+      Math.max(effective.minPosition, this.adjust.bounds[0]) >= Math.min(effective.maxPosition, this.adjust.bounds[1])) {
+      this.pause('快调的行程不在可用范围内，这个动作没有执行。请调整快调设置。')
+      this.adjust = NO_ADJUST
+      this.player.setAdjust(NO_ADJUST)
+    }
     this.player.configureLibrary(this.actionLibrary)
     this.player.configure(this.effective)
     if (restarting) this.report('运动参数已更新：已短暂停止旧动作，并按新的用户限制重新起步。')
@@ -435,13 +465,15 @@ export class ToyController {
 
   async connect(address?: string): Promise<void> {
     if (!this.getSnapshot().enabled) throw new Error(this.conflict || '联动已关闭')
-    if (this.settings?.authorized !== true) throw new Error('请先完成首次授权')
+    if (this.revokePending || this.settings?.authorized !== true) throw new Error('请先完成首次授权')
     const epoch = this.epoch
+    const transport = this.transport
     const attempt = ++this.connectionAttempt
     this.clearNotice()
     try {
-      await this.track(this.transport.connect(address))
-      if (this.disposed || epoch !== this.epoch) this.transport.disconnect()
+      await this.track(transport.connect(address))
+      if (attempt !== this.connectionAttempt || transport !== this.transport) return
+      if (this.disposed || epoch !== this.epoch) transport.disconnect()
       else if (this.transport.state.phase === 'ready') {
         this.deviceConnected = true
         this.rememberConnection()
@@ -453,32 +485,87 @@ export class ToyController {
     }
   }
 
-  /** 断开设备。会话保持接入，状态变成"未连接"；重新连上后恢复。 */
+  /** 主动断开也撤销接入；下次连接成功后由用户重新接入。 */
   disconnect(): void {
     this.connectionAttempt++
+    this.cancelPending()
     const connecting = this.transport.state.phase === 'connecting'
-    this.transport.disconnect()
-    this.report(connecting ? '用户取消了设备连接；需要时可重新连接。' : '用户主动断开设备，已停止继续发动作；重新连接后等待新的有效动作。')
+    const session = this.owner
+    const claim = this.claim
+    this.disconnecting = true
+    try { this.transport.disconnect() } finally { this.disconnecting = false }
+    if (session && this.owner === session) {
+      this.dropOwner('', true)
+      this.options.api.beacon({ action: 'session.detach', session, claim })
+    }
+    this.report(connecting ? '用户取消了设备连接；需要时可重新连接。' : '用户主动断开设备，已停止继续发动作；重新连接后等待新的有效动作。', session)
   }
 
   private createPlayer(): MotionPlayer {
     return new MotionPlayer(this.transport, {
+      replayEnded: () => { this.replayKey = undefined; this.notify() },
+      mayMove: () => this.canControl(),
+      motionSent: () => {
+        this.movedSinceStop = true
+        const session = this.owner
+        const record = session && this.stops.get(session)
+        if (session && record && !criticalStop(record) && record.state !== 'pending') {
+          this.stops.delete(session)
+          this.notify()
+        }
+      },
+      stopObserver: () => {
+        const session = this.owner ?? this.stoppingSession
+        let record: StopRecord | undefined
+        const generation = this.transport.state.targetGeneration ?? 0
+        const ownerId = this.ownerView?.ownerId
+        const kind = this.kind
+        return (state, detail) => {
+          if (!session || (record && this.stops.get(session) !== record)) return
+          if (session === this.owner && (state === 'local' || state === 'accepted')) this.movedSinceStop = false
+          if (criticalStop(this.stops.get(session))) return
+          record = { session, ownerId, kind, generation, state, ...detail && { detail } }
+          rememberStop(this.stops, record)
+          if (criticalStop(record)) writeCriticalStops(this.stops)
+          this.notify()
+        }
+      },
       onStop: (cause, error) => { this.stopped(cause, error) },
       stopFailureHandler: () => {
-        const session = this.owner
+        const session = this.owner ?? this.stoppingSession
+        const claim = this.claim
         return error => {
+          if (this.owner && (session !== this.owner || claim !== this.claim)) return
           if (session === this.owner) this.activity = 'error'
-          this.report(`停止指令发送失败：${error.message}。无法确认设备已停下，请检查设备端并手动停止。`, session ?? null)
+          const record = session ? this.stops.get(session) : undefined
+          if (record && criticalStop(record)) this.report(stopStatus(record)[1], session)
+          else this.report(error.message, session ?? null)
         }
       },
     }, this.options.clock ?? realClock)
   }
 
   private follow(): () => void {
-    let phase = this.transport.state.phase
+    let previous = this.transport.state
     return this.transport.subscribe(() => {
-      if (phase !== 'ready' && this.transport.state.phase === 'ready') this.deviceConnected = true
-      phase = this.transport.state.phase
+      const state = this.transport.state
+      const lost = previous.phase === 'ready' && (state.phase !== 'ready' || state.targetGeneration !== previous.targetGeneration)
+      const becameReady = previous.phase !== 'ready' && state.phase === 'ready'
+      const oldGeneration = previous.targetGeneration ?? 0
+      previous = state
+      if (lost) {
+        const session = this.owner, claim = this.claim
+        const targetChanged = state.phase !== 'disconnected'
+        if (session && !this.disconnecting) this.transition = { session, kind: targetChanged ? 'target' : 'disconnected' }
+        if (session && this.movedSinceStop && !criticalStop(this.stops.get(session)) && this.stops.get(session)?.state !== 'pending') {
+          this.stops.set(session, { session, ownerId: this.ownerView?.ownerId, kind: this.kind, generation: oldGeneration, state: 'lost' })
+          writeCriticalStops(this.stops)
+        }
+        this.movedSinceStop = false
+        this.dropOwner(this.disconnecting ? '' : session ? reentryDetail(targetChanged, this.pausedSession === session) : this.notice, true)
+        if (session && claim) this.options.api.beacon({ action: 'session.detach', session, claim })
+      }
+      if (becameReady) this.deviceConnected = true
       this.rememberConnection()
       this.applyConfig()
       this.syncStatus()
@@ -487,31 +574,32 @@ export class ToyController {
   }
 
   private stopped(cause: StopCause, error: Error | undefined): void {
+    this.replayKey = undefined
     const ended = this.player.endedMode
     if (cause === 'burst-end' && this.phase !== undefined) { this.burstEnded(); return }
     if (cause === 'aftercare-end' && this.phase !== undefined) {
       this.phase = undefined
-      this.activity = 'waiting'
-      this.report('温存已结束，设备已停下；等待 AI 的下一段动作。')
+      this.activity = 'aftercare-ended'
+      this.report('温存已结束；等待 AI 的下一段动作。')
       return
     }
     // 设备阶段被其他原因（断开、出错、超时）中止时，阶段一起结束。
     if (this.phase !== undefined && ended !== 'ai') this.phase = undefined
     if (cause === 'timeout' && ended === 'manual') {
       this.activity = 'timeout'
-      this.report('手动定位已保持 30 秒，已自动停止；等待 AI 的下一段动作。')
+      this.report('手动定位已保持 30 秒，已自动停止发送；等待 AI 的下一段动作。')
       return
     }
     // 超时不清选择：AI 不知道已经超时，下一条回复只写变化项时仍按原来的选择补全（同旧插件）。
     if (cause !== 'timeout' && cause !== 'complete') this.previous = null
     this.activity = cause === 'model' ? 'model-stop' : cause === 'timeout' ? 'timeout' : cause === 'error' || cause === 'stop-error' ? 'error' : 'waiting'
     const stage = this.lastStage === undefined ? '' : `第 ${this.lastStage.index + 1} 段`
-    if (cause === 'error') this.report(`${stage}动作执行已中断：${error?.message ?? '未提供具体原因'}。请检查动作与用户限制，等待后续有效动作。`)
+    if (cause === 'error') this.report(error?.message ?? '')
     else if (cause === 'stop-error') this.report(`停止指令发送失败：${error?.message ?? '未提供具体原因'}。无法确认设备已停下，请检查设备端并手动停止。`)
     else if (cause === 'complete') this.report('单次动作片段已播放完成。')
     else if (cause === 'timeout') this.report(this.lastStage?.tail
-      ? `${stage}为末段，已到 ${this.settings?.motion.autoStopSeconds ?? 30} 秒保护时限，已自动停止；等待后续有效动作。`
-      : `${this.lastStage?.interrupted ? '该回复剩余段落已被新消息打断；' : ''}${stage}之后未等到下一段，超过预计间隔 ${((this.lastStage?.holdMs ?? 0) / 1000).toFixed(1)} 秒加 5 秒保护余量，已自动停止；等待后续有效动作。`)
+      ? `${stage}为末段，已到 ${this.settings?.motion.autoStopSeconds ?? 30} 秒保护时限，已自动停止发送；等待后续有效动作。`
+      : `${this.lastStage?.interrupted ? '该回复剩余段落已被新消息打断；' : ''}${stage}之后未等到下一段，超过预计间隔 ${((this.lastStage?.holdMs ?? 0) / 1000).toFixed(1)} 秒加 5 秒保护余量，已自动停止发送；等待后续有效动作。`)
     else if (cause === 'disconnected') {
       const state = this.transport.state
       this.report(state.phase === 'waiting'
@@ -524,37 +612,98 @@ export class ToyController {
   // ---- 接入和暂停 ----
 
   /** 在这个会话里接入对话。别的会话在驱动设备时，先让它退出。 */
-  async attach(session: string): Promise<void> {
+  async inspectOwner(session: string): Promise<ToySessionView | undefined> {
+    const observedClaim = this.claim
+    const view = await this.options.api.get(session)
+    if (this.disposed || observedClaim !== this.claim) return undefined
+    if (session === this.owner) this.acceptOwner(view.session)
+    if (!this.acceptView(view)) return undefined
+    this.notify()
+    return view.session
+  }
+
+  async attach(session: string, replace?: string): Promise<void> {
     if (!this.getSnapshot().enabled) throw new Error(this.conflict || '联动已关闭')
-    const epoch = this.epoch
-    if (this.settings?.authorized !== true) throw new Error('请先完成首次授权')
-    if (this.transport.state.phase !== 'ready') throw new Error('请先连接设备并等它就绪')
-    if (this.owner !== undefined && this.owner !== session) await this.detach('设备联动已转交另一个对话，本会话已停止并退出。')
-    const view = await this.post({ action: 'session.attach', session, status: 'ready' })
-    if (this.disposed || epoch !== this.epoch || !this.getSnapshot().enabled) {
-      this.options.api.beacon({ action: 'session.detach', session }); return
+    if (this.revokePending || !this.settings?.authorized || !this.controlEpoch) throw new Error('请先完成首次授权')
+    if (this.owner === session && replace === undefined) return
+    if (this.transport.state.phase !== 'ready' && replace === undefined) {
+      const view = await this.options.api.get(session)
+      if (view.session?.ownerId) throw new ClaimConflict(view.session)
+      throw new Error('请先连接设备并等它就绪')
     }
-    this.dropOwner('')
-    this.owner = session
-    this.posted = 'ready'
-    this.acceptOwner(view.session)
-    this.say('')
+    const leaving = this.owner !== undefined ? this.detach('设备联动已转交另一个对话，本会话已停止发送并退出联动。') : undefined
+    this.cancelPending()
+    const epoch = ++this.epoch
+    const claim = Array.from(crypto.getRandomValues(new Uint8Array(24)), byte => byte.toString(16).padStart(2, '0')).join('')
+    const expectedControlEpoch = this.controlEpoch
+    const started = Date.now()
+    const startPaused = replace !== undefined || this.pausedSession === session
+    const status = this.transport.state.phase !== 'ready' ? 'disconnected' : startPaused ? 'paused' : 'ready'
+    this.pendingClaim = { session, claim }
+    const current = () => this.pendingClaim?.claim === claim && epoch === this.epoch && !this.disposed &&
+      !this.revokePending && this.settings?.authorized && expectedControlEpoch === this.controlEpoch &&
+      (replace !== undefined || this.transport.state.phase === 'ready')
+    try {
+      if (leaving) await leaving
+      if (!current()) return
+      const view = await this.post(() => {
+        if (!current()) throw new Error('session.claim.cancelled')
+        return { action: 'session.attach', session, status, claim, replace, expectedControlEpoch, expectedRevision: this.viewRevision }
+      })
+      if (Date.now() >= started + 50000 || !current() || !view.session?.ownerId || !this.acceptView(view) || !current()) {
+        this.options.api.beacon({ action: 'session.detach', session, claim, cancelPending: true })
+        return
+      }
+      this.pendingClaim = undefined
+      if (this.pausedSession && this.pausedSession !== session) this.dropOwner('')
+      this.owner = session
+      this.movedSinceStop = false
+      if (this.stops.delete(session)) writeCriticalStops(this.stops)
+      this.transition = undefined
+      this.takeoverPaused = replace !== undefined
+      this.replacedSession = undefined
+      this.claimDeadline = started + 50000
+      this.rememberReceived(session)
+      this.claim = `${claim}.${view.session.ownerId}`
+      this.watching?.abort()
+      this.ownerView = view.session
+      this.posted = status
+      if (this.pausedSession === session) this.player.pause()
+      else if (replace) this.pause('')
+      this.syncStatus()
+      this.say('')
+    } catch (error) {
+      if (this.pendingClaim?.claim === claim && !(error instanceof ClaimConflict)) this.cancelPending()
+      throw error
+    } finally {
+      if (this.pendingClaim?.claim === claim) this.pendingClaim = undefined
+    }
+  }
+
+  private cancelPending(): void {
+    const pending = this.pendingClaim
+    this.pendingClaim = undefined
+    if (pending) this.options.api.beacon({ action: 'session.detach', cancelPending: true, ...pending })
   }
 
   /** 退出联动：设备停下，规则从这个会话的提示词里去掉。 */
-  async detach(reason = '用户退出当前对话的联动，动作已停止；重新接入后等待新的有效动作。'): Promise<void> {
+  async detach(reason = '用户退出当前对话的联动，已停止发送动作；重新接入后等待新的有效动作。'): Promise<void> {
     const session = this.owner
-    if (session === undefined) return
+    const claim = this.claim
+    this.cancelPending()
+    if (session === undefined) { if (this.pausedSession) this.dropOwner(reason); return }
     this.dropOwner(reason)
-    await this.post({ action: 'session.detach', session })
+    await this.post({ action: 'session.detach', session, claim })
   }
 
   /** 暂停按钮和暂停快捷键：设备和文字一起停。 */
-  pause(notice = '已通过暂停按钮暂停设备和分段文字；点击“继续设备”恢复。'): void {
+  pause(notice = '已通过暂停按钮暂停设备和分段文字；点击“继续设备”恢复。继续后只响应新的动作。'): void {
     if (this.owner === undefined || this.paused) return
     this.paused = true
+    this.pausedSession = this.owner
     // 手动定位不保留：暂停后设备停在原位，恢复时等 AI 的下一段动作。
-    if (this.player.mode === 'manual') this.player.stop('user')
+    this.stopReplay()
+    if (this.player.mode === 'manual' || this.player.mode === 'extension') this.player.stop('user')
     this.player.pause()
     this.releaseText ??= this.segments?.pause(this.owner)
     this.report(notice)
@@ -562,9 +711,23 @@ export class ToyController {
     this.notify()
   }
 
+  resumeTextOnly(session: string): void {
+    if (this.owner || this.pausedSession !== session) return
+    this.textReleased = true
+    this.releaseText?.()
+    this.releaseText = undefined
+    this.notify()
+  }
+
   resume(): void {
-    if (!this.paused) return
+    if (!this.paused || !this.owner || Date.now() >= this.claimDeadline || this.transport.state.phase !== 'ready' || (this.segments && !this.segments.received)) return
+    if (this.transport.requiresStopAck && this.stops.get(this.owner)?.state === 'pending') return
+    if (this.player.motionBlocked || !this.effective) return
+    this.rememberReceived(this.owner)
+    this.pausedSession = undefined
+    this.textReleased = false
     this.paused = false
+    this.takeoverPaused = false
     this.notice = ''
     this.releaseText?.()
     this.releaseText = undefined
@@ -574,17 +737,32 @@ export class ToyController {
   }
 
   /** 本页不再驱动这个会话。只改本地状态，不通知 host。 */
-  private dropOwner(notice: string): void {
+  private rememberReceived(session: string): void {
+    this.received = new Map(this.segments?.received?.(session))
+  }
+
+  private dropOwner(notice: string, lostTarget = false): void {
     const session = this.owner
-    this.player.stop('user')
-    this.previous = null
-    this.releaseText?.()
-    this.releaseText = undefined
+    this.cancelPending()
+    this.stoppingSession = session
     this.owner = undefined
+    this.takeoverPaused = false
+    this.claim = undefined
+    this.player.stop('user', undefined, !lostTarget)
+    this.stoppingSession = undefined
+    this.previous = null
+    this.generating = undefined
+    this.received.clear()
+    if (!lostTarget) {
+      this.textReleased = false
+      this.pausedSession = undefined
+      this.releaseText?.()
+      this.releaseText = undefined
+      this.paused = false
+    }
     this.ownerView = undefined
     this.posted = undefined
     this.syncWarning = ''
-    this.paused = false
     this.runs.clear()
     this.lastStage = undefined
     this.activity = 'waiting'
@@ -592,17 +770,29 @@ export class ToyController {
     this.player.setAdjust(NO_ADJUST)
     this.phase = undefined
     this.safetyInput = new SafetyWordInput()
-    this.safetySpeed = undefined
-    this.safetyReplies.clear()
-    this.player.setSpeedLimit(undefined)
+    if (!lostTarget) {
+      this.safetySpeed = undefined
+      this.safetyReplies.clear()
+      this.player.setSpeedLimit(undefined)
+    }
     if (notice !== '') this.report(notice, session)
     else this.say('', session)
   }
 
+  private lostClaim(view: ToySessionView): void {
+    if (view.attached) {
+      this.replacedSession = this.owner
+      this.quiesce(REPLACED_DETAIL)
+    } else if (this.owner && Date.now() >= this.claimDeadline) {
+      this.transition = { session: this.owner, kind: 'expired' }
+      this.quiesce(EXPIRED_DETAIL)
+    } else this.quiesce('后台确认本会话已退出联动，本页动作已停止；需要时请重新接入。')
+  }
+
   private acceptOwner(view: ToySessionView | undefined): void {
     if (view === undefined) return
-    if (!view.attached) {
-      this.dropOwner('后台确认本会话已退出联动，本页动作已停止；需要时请重新接入。')
+    if (!view.attached || view.ownerId !== this.ownerView?.ownerId) {
+      this.lostClaim(view)
       return
     }
     this.ownerView = view
@@ -611,8 +801,9 @@ export class ToyController {
   private async refreshOwner(): Promise<void> {
     const session = this.owner
     if (session === undefined) return
+    const claim = this.claim
     const view = await this.options.api.get(session)
-    if (this.owner === session) this.acceptOwner(view.session)
+    if (claim === this.claim && this.owner === session) this.acceptOwner(view.session)
   }
 
   private status(): DeviceStatus {
@@ -627,10 +818,11 @@ export class ToyController {
     const status = this.status()
     if (status === this.posted) return
     this.posted = status
-    void this.post({ action: 'session.status', session, status }).then(
-      (view) => { if (this.owner === session) { this.syncWarning = ''; this.acceptOwner(view.session); this.notify() } },
+    const claim = this.claim
+    void this.post({ action: 'session.status', session, status, claim }).then(
+      (view) => { if (claim === this.claim && this.owner === session) { this.syncWarning = ''; this.acceptOwner(view.session); this.notify() } },
       async (error: unknown) => {
-        if (this.owner !== session) return
+        if (claim !== this.claim || this.owner !== session) return
         this.posted = undefined
         this.syncWarning = `上次设备状态未同步到对话：${messageOf(error)}。这次上报失败本身没有触发停止。`
         this.notify()
@@ -640,9 +832,22 @@ export class ToyController {
   }
 
   private post(action: ToyAction | (() => ToyAction), accept?: (view: ToyView) => void) {
-    const next = this.queue.catch(() => {}).then(() => this.options.api.post(typeof action === 'function' ? action() : action)).then(view => { accept?.(view); return view })
-    this.queue = next
-    return this.track(next)
+    if ((!this.controlEpoch || this.settingsRevision === undefined) && typeof action !== 'function'
+      && action.action !== 'authorization.revoke') return Promise.reject(new Error('设置已变化，请刷新页面'))
+    const ownedClaim = typeof action !== 'function' && 'claim' in action ? action.claim : undefined
+    const next = this.queue.catch(() => {}).then(() => this.options.api.post(typeof action === 'function' ? action() : action)).then(view => {
+      if (ownedClaim && ownedClaim === this.claim && view.session) this.acceptOwner(view.session)
+      accept?.(view)
+      return view
+    })
+    const guarded = next.catch(error => {
+      if (ownedClaim && ownedClaim === this.claim && error instanceof ClaimConflict) {
+        this.lostClaim(error.owner)
+      }
+      throw error
+    })
+    this.queue = guarded
+    return this.track(guarded)
   }
 
   private async track<T>(promise: Promise<T>): Promise<T> {
@@ -659,9 +864,15 @@ export class ToyController {
   // ---- 右栏本场控制 ----
 
   /** 只由 QQ 会话的发送回显／用户消息观察器调用，草稿和 AI 文字不进入这里。 */
-  observeInput(session: string, chat: string, submissions: string): void {
+  observeInput(session: string, chat: string, submissions: string, generating = false): void {
+    if (session !== this.owner) return
+    if (this.generating !== (generating ? session : undefined)) {
+      this.generating = generating ? session : undefined
+      if (generating) this.stopReplay()
+      this.notify()
+    }
     if (!this.driving(session)) return
-    this.safetyInput.observe(chat, submissions, (text, replies) => { this.safetyWord(session, text, replies) })
+    this.safetyInput.observe(chat, submissions, (text, replies) => { this.stopReplay(); this.safetyWord(session, text, replies) })
   }
 
   private safetyWord(session: string, text: string, replies: readonly string[]): void {
@@ -681,6 +892,31 @@ export class ToyController {
   get burstSettings(): BurstSettings { return this.settings?.burst ?? DEFAULT_BURST }
 
   /** 能否由右栏直接驱动：已接入、设备就绪、未暂停。 */
+  extensionSession(): string | undefined {
+    return this.canControl() && this.phase === undefined && this.player.mode !== 'manual' ? this.owner : undefined
+  }
+
+  playExtension(session: string, points: readonly { at: number; pos: number }[], loop: boolean, source?: object): void {
+    if (session !== this.extensionSession()) return
+    if (!Array.isArray(points) || points.length < 2 || points.length > 512) throw new Error('扩展动作需要 2–512 个轨迹点')
+    let previous = -1
+    for (const { at, pos } of points) {
+      if (!Number.isInteger(at) || at <= previous || at > 120000 || !Number.isFinite(pos) || pos < 0 || pos > 100) throw new Error('扩展动作轨迹无效')
+      previous = at
+    }
+    if (points[0]!.at !== 0 || (loop && points[0]!.pos !== points.at(-1)!.pos)) throw new Error('扩展动作起点或循环端点无效')
+    this.extensionOwner = source
+    this.player.playExtension(points, loop)
+    this.notify()
+  }
+
+  stopExtension(session: string, source?: object): void {
+    if (this.owner === session && this.player.mode === 'extension' && (source === undefined || source === this.extensionOwner)) {
+      this.player.stop('user')
+      this.notify()
+    }
+  }
+
   private canControl(): boolean {
     return this.driving(this.owner ?? '') && this.transport.state.phase === 'ready' && !this.paused
   }
@@ -690,6 +926,11 @@ export class ToyController {
     if (this.owner === undefined || this.effective === undefined) return
     if (patch.bounds !== undefined && (!patch.bounds.every(Number.isFinite) || patch.bounds[0] >= patch.bounds[1])) return
     if (patch.speed !== undefined && !Number.isFinite(patch.speed)) return
+    if (patch.bounds && this.transport.state.hardware &&
+      Math.max(this.effective.minPosition, Math.ceil(patch.bounds[0])) >= Math.min(this.effective.maxPosition, Math.floor(patch.bounds[1]))) {
+      this.pause('快调的行程不在可用范围内，这个动作没有执行。请调整快调设置。')
+      return
+    }
     const next = { ...this.adjust, ...patch }
     const actual = liveMotion(null, this.effective, next)
     this.adjust = { ...next, ...next.bounds === undefined ? {} : { bounds: actual.bounds }, ...next.speed === undefined ? {} : { speed: actual.speed } }
@@ -732,7 +973,7 @@ export class ToyController {
     this.activity = 'moving'
     this.say('')
     // 消息发不出去不影响设备流程。
-    try { await this.post({ action: 'session.climax', session }) }
+    try { await this.post({ action: 'session.climax', session, claim: this.claim }) }
     catch (error) { if (this.owner === session) this.say(`设备已开始高潮，但没能通知 AI：${messageOf(error)}`) }
   }
 
@@ -743,18 +984,18 @@ export class ToyController {
     const session = this.owner
     this.phase = undefined
     this.player.stop('user')
-    this.activity = 'waiting'
-    this.report(phase.kind === 'burst' ? '已取消高潮，设备停在原位；等待 AI 的下一段动作。' : '已结束温存，设备停在原位；等待 AI 的下一段动作。')
+    this.activity = phase.kind === 'burst' ? 'burst-cancelled' : 'aftercare-cancelled'
+    this.report(phase.kind === 'burst' ? '已取消高潮，不再发送动作；等待 AI 的下一段动作。' : '已结束温存，不再发送动作；等待 AI 的下一段动作。')
     // 高潮／温存消息还没开始处理时撤回；已在处理的回复照常出字，动作不会补执行。
-    if (session !== undefined) await this.post({ action: 'session.climax.cancel', session }).catch(() => {})
+    if (session !== undefined) await this.post({ action: 'session.climax.cancel', session, claim: this.claim }).catch(() => {})
   }
 
   /** 高潮刺激自然结束：按设置进入温存或停止。 */
   private burstEnded(): void {
     this.phase = undefined
     if (this.burstSettings.after === 'aftercare' && this.owner !== undefined) { this.startAftercare(); return }
-    this.activity = 'waiting'
-    this.report('高潮已结束，设备已停下；等待 AI 的下一段动作。')
+    this.activity = 'burst-ended'
+    this.report('高潮已结束；等待 AI 的下一段动作。')
   }
 
   private startAftercare(): void {
@@ -765,7 +1006,7 @@ export class ToyController {
     this.say('')
     // 消息发不出去不影响设备温存。
     const session = this.owner!
-    void this.post({ action: 'session.aftercare', session })
+    void this.post({ action: 'session.aftercare', session, claim: this.claim })
       .catch(error => { if (this.owner === session) this.say(`设备已转入温存，但没能通知 AI：${messageOf(error)}`) })
   }
 
@@ -774,8 +1015,14 @@ export class ToyController {
   /** 接上或断开 dsh-qqbot 的浏览器端服务。返回撤销函数；调用方插件停用时 cordis 也会自动撤销登记和暂停。 */
   connectSegments(segments: QqbotSegments): () => void {
     this.segments = segments
-    if (this.paused && this.owner !== undefined) this.releaseText = segments.pause(this.owner)
+    if (this.pausedSession && !this.textReleased) this.releaseText = segments.pause(this.pausedSession)
     const unregister = segments.register({
+      started: session => { if (session === this.owner) { this.stopReplay(); this.notify() } },
+      adjusted: (session, reply, index, remaining) => {
+        if (this.driving(session) && this.lastStage?.key === runKey(session, reply) && this.lastStage.index === index && !this.phase && !this.safetyReplies.has(this.lastStage.key) && this.player.mode === 'ai' && this.player.intent) {
+          this.player.reveal(undefined, remaining)
+        }
+      },
       durations: (session, reply, stages, index) => this.durations(session, reply, stages, index),
       revealed: (session, reply, index, stage, holdMs) => { this.revealed(session, reply, index, stage, holdMs) },
       ended: (session, reply, reason) => { this.ended(session, reply, reason) },
@@ -788,14 +1035,14 @@ export class ToyController {
       this.releaseText = undefined
       // 没有时钟就没有段落，也就不会再有动作；正在走的停下。
       this.player.stop('user')
-      if (this.owner !== undefined) this.report('分段显示服务已退出，当前动作已停止；服务恢复后等待新的有效动作。')
+      if (this.owner !== undefined) this.report('分段显示服务已退出，当前已停止发送动作；服务恢复后等待新的有效动作。')
       this.notify()
     }
   }
 
   /** 这个会话的段落动作要不要执行。 */
   private driving(session: string): boolean {
-    return this.getSnapshot().enabled && session === this.owner && this.settings?.authorized === true && this.effective !== undefined
+    return !this.paused && Date.now() < this.claimDeadline && this.transport.state.phase === 'ready' && !this.revokePending && this.getSnapshot().enabled && session === this.owner && this.settings?.authorized === true && this.effective !== undefined
   }
 
   private run(session: string, reply: string): Run {
@@ -809,20 +1056,20 @@ export class ToyController {
     return run
   }
 
-  /**
-   * 设备按 AI 动作运动时的段落停留：写了新动作的段落停满节奏秒数（右栏本场 > 设置默认），
-   * 动作没变的接续段只停到读完。设备停着时返回 undefined，用 qqbot 的打字节奏。
-   */
-  private durations(session: string, reply: string, stages: readonly SegmentStage[], index: number): number | undefined {
+  private durations(session: string, reply: string, stages: readonly SegmentStage[], index: number) {
     const stage = stages[index]
-    if (!this.driving(session) || stage === undefined || stage.salvaged === true) return undefined
+    if (!this.driving(session) || !stage || stage.salvaged || this.phase !== undefined || index < (this.received.get(reply) ?? 0)) return undefined
     const key = runKey(session, reply)
-    if (this.safetyReplies.has(key) || this.phase !== undefined) return undefined
-    const run = this.run(session, reply)
+    if (this.safetyReplies.has(key)) return undefined
+    const run = this.runs.get(key)
+    const previous = run ? run.current : this.previous
     try {
-      let active = run.start
-      for (const intent of resolveStageIntents(stages.slice(0, index + 1), run.start)) if (intent !== undefined) active = intent
-      return active === null || this.player.isCompletedSelection(active) ? undefined : pacingHold(stage.text, stage.motion !== undefined, this.pacing)
+      const active = stage.motion === undefined ? previous : reduceIntent(previous, stage.motion, this.player.selectedName)
+      if (!active || (active === previous && this.player.isCompletedSelection(active))) return undefined
+      if (index > 0 && active === previous && this.player.intent === null) return undefined
+      const fresh = stage.motion !== undefined && (active !== previous || this.player.intent === null || this.player.mode !== 'ai')
+      const pacing = this.pacing
+      return (typingMs: number) => pacingHold(typingMs, fresh, pacing)
     } catch {
       // 动作本身不合法时，显示这一段时会停下并报告；这里只退回 qqbot 自己的间隔。
       return undefined
@@ -830,9 +1077,22 @@ export class ToyController {
   }
 
   private revealed(session: string, reply: string, index: number, stage: SegmentStage, holdMs: number | undefined): void {
-    if (!this.driving(session)) return
+    if (this.paused && session === this.owner && stage.motion && typeof stage.motion === 'object' &&
+      'stop' in stage.motion && stage.motion.stop === true) {
+      this.player.stop('model')
+      this.previous = null
+      this.runs.clear()
+      this.report(`AI 在第${index + 1} 段要求停止；等待后续有效动作。`)
+      return
+    }
+    if (!this.driving(session) || index < (this.received.get(reply) ?? 0)) return
     const key = runKey(session, reply)
     if (this.safetyReplies.has(key)) return
+    if (this.player.mode === 'extension' && stage.salvaged !== true) {
+      if (stage.motion && typeof stage.motion === 'object' && 'stop' in stage.motion && stage.motion.stop === true) this.stopExtension(session)
+      return
+    }
+    this.stopReplay()
     const takeover = this.safetySpeed !== undefined
     if (takeover) {
       this.safetySpeed = undefined
@@ -855,18 +1115,28 @@ export class ToyController {
       this.fail(run, `第 ${index + 1} 段回复格式有误，只能恢复文字，动作未执行`)
       return
     }
+    let continued: boolean
     let intent: Intent | null | undefined
     try {
       // 与 resolveStageIntents 相同：第一段没写 motion 时沿用回复开始时的选择，其余没写的不变。
-      if (stage.motion === undefined) intent = index === 0 ? run.start ?? undefined : undefined
-      else intent = run.current = reduceIntent(run.current, stage.motion)
+      if (stage.motion === undefined) {
+        continued = this.player.mode === 'ai' && this.player.intent !== null
+        intent = index === 0 ? run.start ?? undefined : undefined
+      } else {
+        const active = reduceIntent(run.current, stage.motion, this.player.selectedName)
+        continued = active !== null && active === run.current && this.player.mode === 'ai' && (index > 0 || this.player.intent !== null)
+        if (active && active !== run.current && this.player.completed) this.player.stop('user')
+        intent = continued ? undefined : active
+        run.current = active
+      }
     } catch (error) {
       this.recordAction(session, reply, index, '动作信息无效')
       this.fail(run, `第 ${index + 1} 段的动作无效：${motionError(error)}`)
       return
     }
+    const modelStop = stage.motion !== undefined && intent === null
     if (this.phase !== undefined) {
-      this.recordAction(session, reply, index, this.actionLabel())
+      this.recordAction(session, reply, index, modelStop ? '停止' : continued || intent === undefined ? undefined : this.actionLabel())
       this.notify()
       return
     }
@@ -881,7 +1151,9 @@ export class ToyController {
     this.lastStage = { key: runKey(session, reply), index, tail: holdMs === undefined, holdMs }
     this.player.reveal(intent, holdMs)
     if (this.player.completed) this.activity = 'waiting'
-    this.recordAction(session, reply, index, `${this.actionLabel()}${stage.motion === undefined && this.player.intent !== null ? ' · 沿用' : ''}`)
+    const action = intent === undefined && !continued ? null : this.player.intent
+    const label = modelStop ? '停止' : continued || action === null ? undefined : describeAction(action, this.effective, this.player.selectedName, true)
+    this.recordAction(session, reply, index, label, action ? { ...action, action: this.player.selectedName ?? action.action } : undefined, continued)
     if (intent !== undefined && !this.player.completed) this.previous = this.player.intent
     this.notify()
   }
@@ -890,6 +1162,7 @@ export class ToyController {
     const key = runKey(session, reply)
     const run = this.runs.get(key)
     this.runs.delete(key)
+    this.notify()
     if (this.safetyReplies.has(key)) return
     if (reason === 'closed' && run !== undefined && this.driving(session) && this.player.mode === 'ai') {
       this.player.stop('user')
@@ -913,16 +1186,61 @@ export class ToyController {
     this.notify()
   }
 
-  private recordAction(session: string, reply: string, index: number, label: string): void {
+  private recordAction(session: string, reply: string, index: number, label: string | undefined, intent?: Intent, continued = false): void {
     const key = runKey(session, reply)
     let row = this.annotations.get(key)
     if (row === undefined) { row = new Map(); this.annotations.set(key, row) }
-    row.set(index, label)
+    row.set(index, { label, intent, continued })
     if (this.annotations.size > 500) this.annotations.delete(this.annotations.keys().next().value!)
   }
 
   stageAction(session: string, reply: string, index: number): string | undefined {
-    return this.annotations.get(runKey(session, reply))?.get(index)
+    return this.annotations.get(runKey(session, reply))?.get(index)?.label
+  }
+
+  stageAnnotation(session: string, reply: string, stages: readonly SegmentStage[], index: number) {
+    return this.annotations.get(runKey(session, reply))?.get(index) ?? historicalStage(stages, index)
+  }
+
+  stageIntent(session: string, reply: string, stages: readonly SegmentStage[], index: number): Intent | undefined {
+    const record = this.annotations.get(runKey(session, reply))?.get(index)
+    return record ? record.intent : historicalStage(stages, index).intent
+  }
+
+  private stopReplay(): void {
+    if (this.replayKey && this.player.mode === 'ai') {
+      const previous = this.previous
+      this.player.stop('user')
+      this.previous = previous
+    }
+    this.replayKey = undefined
+  }
+
+  replayState(session: string, reply: string, index: number) {
+    const playing = this.player.mode === 'ai' && this.replayKey === runKey(runKey(session, reply), String(index))
+    const unavailable = !this.driving(session) || !!this.phase || this.player.motionBlocked
+    const busy = this.generating === session || !!this.segments?.received?.(session).size
+    const seconds = this.settings?.motion.autoStopSeconds ?? 30
+    const title = unavailable ? '设备未连接' : busy ? '回复进行中，稍后再试' : playing ? '停止重放'
+      : seconds === 0 ? '重放并循环这段动作（不自动停止）' : `重放并循环这段动作（${seconds} 秒后自动停止）`
+    return { title, playing, disabled: unavailable || busy }
+  }
+
+  replayStage(session: string, reply: string, stages: readonly SegmentStage[], index: number): void {
+    const state = this.replayState(session, reply, index)
+    if (state.disabled) return
+    if (state.playing) { this.stopReplay(); this.notify(); return }
+    const intent = this.stageIntent(session, reply, stages, index)
+    if (!intent) return
+    const previous = this.previous
+    const recorded = this.annotations.get(runKey(session, reply))?.get(index)?.intent
+    this.player.replay(intent, recorded?.action)
+    if (this.player.intent !== null) {
+      this.previous = previous
+      this.replayKey = runKey(runKey(session, reply), String(index))
+      this.lastStage = { key: runKey(session, reply), index, tail: true, holdMs: undefined }
+    }
+    this.notify()
   }
 
   private actionLabel(): string {
@@ -935,7 +1253,7 @@ export class ToyController {
       const actual = liveMotion(this.player.intent, this.effective, this.adjust)
       return `${this.player.presetName ?? this.player.intent.action} · 行程 ${actual.bounds.join('–')} · ${actual.speed} unit/s`
     }
-    return describeAction(this.player.intent, this.effective, this.player.presetName)
+    return describeAction(this.player.intent, this.effective, this.player.selectedName)
   }
 
   /** 右侧面板只读播放器现有状态；读取不续期、不发包、不恢复运动。 */
@@ -978,7 +1296,7 @@ export class ToyController {
       return true
     }
     if (!matchesHotkey(this.settings.hotkey, event)) return false
-    this.pause('已通过暂停快捷键暂停设备和分段文字；点击“继续设备”或使用已设置的恢复快捷键恢复。')
+    this.pause('已通过暂停快捷键暂停设备和分段文字；点击“继续设备”或使用已设置的恢复快捷键恢复。继续后只响应新的动作。')
     return true
   }
 
@@ -986,9 +1304,12 @@ export class ToyController {
 
   /** 页面关闭：停下设备，告诉 host 退出联动（keepalive，不等结果）。 */
   pagehide(reason = '当前页面正在关闭或刷新，已停止继续发动作并退出联动。'): void {
+    const claim = this.claim
     const session = this.owner
+    this.epoch++
+    this.connectionAttempt++
     this.dropOwner(reason)
-    if (session !== undefined) this.options.api.beacon({ action: 'session.detach', session })
+    if (session !== undefined) this.options.api.beacon({ action: 'session.detach', session, claim })
     this.transport.disconnect()
   }
 

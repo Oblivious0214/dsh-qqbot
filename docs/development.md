@@ -4,7 +4,7 @@
 
 ## 开发位置与依赖
 
-本机源码在 `E:/ServeU/AIChat/qqbot/`，在此执行全部 pnpm 命令。使用 Node.js 24 和 pnpm 10；本机开发宿主环境已准备好，位于 `.dev/dsh/`，package.json 与 lockfile 的 `link:./.dev/dsh/...` 指向这里，不需要重装 profile 或启动宿主。
+本机源码在 `E:/ServeU/AIChat/qqbot/`，在此执行全部 pnpm 命令。宿主最低版本为 0.2.1，支持 0.2.2-rc.5。宿主优先检查 engines.dsh，并在 semver 判断中包含预发布版本。两个 DSH peer 保留 0.3.0 上界，并显式接受 0.2.2 预发布版本，以兼容默认 semver 判断。使用 Node.js 24 和 pnpm 10；本机开发宿主环境已准备好，位于 `.dev/dsh/`，package.json 与 lockfile 的 `link:./.dev/dsh/...` 指向这里，不需要重装 profile 或启动宿主。
 
 ```powershell
 cd E:\ServeU\AIChat\qqbot
@@ -55,4 +55,4 @@ pnpm run build
 
 预设文件v2只含version、current与presets。共享视图currentPreset，显式操作preset.current；角色不携带预设字段。普通组装、自动接话与查看器统一经QqbotData.jailbreakFor读取current。独立预设页选择只编辑，新建/复制保存不启用，使用中删除回退剩余第一份，末份不可删除。
 
-v1迁移先独占保存presets.json.pre-v2原字节，以原default作为current，角色绑定只留备份。配置包接受并忽略旧role.preset，新导出无绑定，导入只追加；酒馆旧assignments仅兼容验证。三段原文和section order不改，切换或编辑当前预设仅沿既有机制改变下一次组装的前缀；不改进行中请求和历史。
+v1迁移先独占保存presets.json.pre-v2原字节，以原default作为current，角色绑定只留备份。配置包接受并忽略旧role.preset，新导出无绑定，导入只追加。三段原文和section order不改，切换或编辑当前预设仅沿既有机制改变下一次组装的前缀；不改进行中请求和历史。

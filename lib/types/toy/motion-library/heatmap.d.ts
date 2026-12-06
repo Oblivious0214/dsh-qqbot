@@ -1,5 +1,5 @@
 import type { MotionScript } from './script.ts';
-export interface HeatBucket {
+interface HeatBucket {
     fromMs: number;
     toMs: number;
     min: number;
@@ -10,3 +10,4 @@ export interface HeatBucket {
 export declare function heatmapColor(movement: number, peak: number): string;
 /** 原始线段与窗口桶相交积分；显示数据从不用于保存。 */
 export declare function buildHeatmap(script: MotionScript, from: number, to: number, count: number): HeatBucket[];
+export {};

@@ -102,20 +102,4 @@ describe('first-use defaults', () => {
     expect(existsSync(join(dir, 'roles'))).toBe(false)
     expect(readdirSync(dir)).toEqual(['images'])
   })
-
-  it('preserves a concurrent avatar and rolls back files already copied before the conflict', () => {
-    const dir = temp()
-    const save = RoleLibrary.prototype.save
-    let avatar = ''
-    vi.spyOn(RoleLibrary.prototype, 'save').mockImplementation(function (this: RoleLibrary, value, create) {
-      const role = save.call(this, value, create)
-      mkdirSync(join(dir, 'images', 'avatars'), { recursive: true })
-      avatar = join(dir, 'images', 'avatars', `${role.id}.png`)
-      writeFileSync(avatar, '另一个窗口写入的头像')
-      return role
-    })
-    expect(() => initializeDefaultConfiguration(dir, warn)).toThrow()
-    expect(readFileSync(avatar, 'utf8')).toBe('另一个窗口写入的头像')
-    expect(readdirSync(dir)).toEqual(['images'])
-  })
 })

@@ -43,6 +43,7 @@ export declare class UiStore {
     private settingsCache;
     constructor(dir: string, warn: Warn);
     clearCache(): void;
+    private generation;
     private get file();
     private get imageDir();
     private get avatarDir();

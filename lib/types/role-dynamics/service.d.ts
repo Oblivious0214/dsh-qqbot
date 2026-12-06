@@ -8,7 +8,7 @@ export interface DynamicsOptions {
     history: HistoryView;
     config(roleId: string): unknown | undefined;
     isSelected(target: Target): boolean;
-    epoch: string;
+    epoch: string | (() => string);
     clock?: () => number;
     id?: () => string;
 }
@@ -26,7 +26,8 @@ export interface RolePersistencePort {
 /** No host imports. All mutations reload the authoritative journal inside the queue. */
 export declare class RoleDynamicsService {
     private readonly options;
-    private epoch;
+    private epochValue;
+    private get epoch();
     private disposed;
     private lifecycle;
     private queue;
@@ -34,7 +35,9 @@ export declare class RoleDynamicsService {
     private readonly blockedRoles;
     private readonly knownRoles;
     private readonly sources;
-    private readonly handles;
+    private readonly handleSecret;
+    private readonly invalidations;
+    private readonly receipts;
     private readonly stoppedTurns;
     private readonly listeners;
     private ai;
@@ -76,6 +79,7 @@ export declare class RoleDynamicsService {
     private stableContext;
     projectModel(target: Target): Promise<ModelProjection | undefined>;
     beginTurn(target: Target, turnStart: number): Promise<TurnHandle | undefined>;
+    private turnToken;
     private resolve;
     private changes;
     private operation;
@@ -106,6 +110,7 @@ export declare class RoleDynamicsService {
     /** Trusted data-layer boundary: ROLE.md and journal recovery share the existing queue.
      * The scoped port expires before queued model/user operations can resume. */
     withRolePersistence<T>(roleId: string, body: (port: RolePersistencePort) => Promise<T>): Promise<T>;
+    withRolesPersistence<T>(body: (portFor: (roleId: string) => RolePersistencePort) => Promise<T>): Promise<T>;
     /** Freeze the operation boundary before any flush. Keep completed history recoverable
      * even if preparation fails, and persist it before the outer rollback backup. */
     private preparePersistence;

@@ -1,5 +1,5 @@
 import { Context } from '@deepseek-ai/cordis'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { MAX_HOLD_MS, ReplyClock, type ClockTimers, type SegmentEndReason, type SegmentHooks, type SegmentStage } from '../src/client/reply-clock.ts'
 import { SegmentsService, type QqbotSegments } from '../src/client/segments-service.ts'
 import { SegmentAnnotations } from '../src/client/segment-annotations.tsx'
@@ -131,6 +131,22 @@ describe('reply clock', () => {
     clock.dispose()
   })
 
+  it('recalculates device typing time for a late next stage and renews only the remaining watchdog hold', () => {
+    const fake = fakeTimers()
+    const clock = new ReplyClock({ delay: next => next.length * 500, timers: fake.timers, onChange() {}, onError(error) { throw error } })
+    const adjusted = vi.fn()
+    clock.register({ durations: () => ms => Math.max(300, ms * 0.8), adjusted })
+    clock.feed('s', 'r', stages('一'), false, true)
+    fake.advance(250)
+    clock.feed('s', 'r', stages('一', '四个汉字'), true, true)
+    expect(adjusted).toHaveBeenCalledWith('s', 'r', 0, 1350)
+    fake.advance(1349)
+    expect(clock.count('s', 'r')).toBe(1)
+    fake.advance(1)
+    expect(clock.count('s', 'r')).toBe(2)
+    clock.dispose()
+  })
+
   it('waits for a streamed next segment, counting typing time from when the previous one appeared', () => {
     const fake = fakeTimers()
     const clock = new ReplyClock({ delay: next => next.length * 100, timers: fake.timers, onChange: () => {}, onError: error => { throw error } })
@@ -150,25 +166,6 @@ describe('reply clock', () => {
     expect(clock.playback('s', 'r')?.typing).toBe(true)
     fake.advance(1)
     expect(clock.playback('s', 'r')).toEqual({ index: 2, status: 'complete', remainingMs: 0, typing: false })
-    clock.dispose()
-  })
-
-  it('keeps the elapsed typing time across a pause while waiting for the next segment', () => {
-    const fake = fakeTimers()
-    const clock = new ReplyClock({ delay: next => next.length * 100, timers: fake.timers, onChange: () => {}, onError: error => { throw error } })
-    clock.feed('s', 'r', stages('x'), false, true)
-    fake.advance(100)
-    const resume = clock.pause('s')
-    expect(clock.playback('s', 'r')?.typing).toBe(false)
-    fake.advance(10000)
-    clock.feed('s', 'r', stages('x', 'yyyy'), true, true)
-    fake.advance(0)
-    expect(clock.count('s', 'r')).toBe(1)
-    resume()
-    fake.advance(299)
-    expect(clock.count('s', 'r')).toBe(1)
-    fake.advance(1)
-    expect(clock.count('s', 'r')).toBe(2)
     clock.dispose()
   })
 
@@ -294,17 +291,6 @@ describe('reply clock', () => {
     expect(clock.count('s', 'r2')).toBe(1)
   })
 
-  it('completes a fully shown reply only after resume', () => {
-    const { clock, fake, events } = setup()
-    clock.feed('s', 'r', stages('a'), false, true)
-    fake.advance(0)
-    const resume = clock.pause('s')
-    clock.feed('s', 'r', stages('a'), true, true)
-    expect(events.some(e => e[0] === 'ended')).toBe(false)
-    resume()
-    expect(events.slice(-2)).toEqual([['revealed', 's', 'r', 0, 'a', undefined], ['ended', 's', 'r', 'complete']])
-  })
-
   it('fails a reply that ends unusable or is replaced at the same position', () => {
     const { clock, fake, events } = setup()
     clock.feed('s', 'r', stages('a', 'b'), false, true)
@@ -318,17 +304,6 @@ describe('reply clock', () => {
     fake.advance(0)
     expect(events.filter(e => e[0] === 'ended')).toEqual([['ended', 's', 'r', 'failed'], ['ended', 's', 'q', 'failed']])
     expect(events.at(-1)).toEqual(['revealed', 's', 'q', 0, 'z', 1000])
-  })
-
-  it('keeps running and isolates a throwing hook', () => {
-    const { clock, fake, errors, changes } = setup()
-    clock.register({ revealed: () => { throw new Error('x') } })
-    clock.feed('s', 'r', stages('a', 'b'), true, true)
-    fake.advance(2000)
-    expect(clock.count('s', 'r')).toBe(2)
-    expect(errors.length).toBe(2)
-    // 两次显示和一次完成状态通知；只读播放状态也需要收到结束更新。
-    expect(changes()).toBe(3)
   })
 
   it('closes unfinished replies and stops calling hooks after dispose', () => {

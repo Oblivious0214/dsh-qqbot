@@ -1,5 +1,5 @@
 import type { MotionScript } from './script.ts'
-export interface HeatBucket { fromMs: number; toMs: number; min: number; max: number; movement: number; coveredMs: number }
+interface HeatBucket { fromMs: number; toMs: number; min: number; max: number; movement: number; coveredMs: number }
 // 参照 ServeUCentral 热力图的五档配色，积分仍使用本插件原始线段。
 const HEAT_COLORS = ['#244b5c', '#75b9d1', '#efce62', '#f39944', '#f53e2e'] as const
 export function heatmapColor(movement: number, peak: number): string {

@@ -22,6 +22,8 @@ export declare class PhoneController {
     private resetting;
     private queue;
     constructor(options: ControllerOptions);
+    private generation;
+    private load;
     private available;
     private address;
     snapshot(): PhoneView;

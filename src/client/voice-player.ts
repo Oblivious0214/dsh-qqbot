@@ -268,27 +268,25 @@ export class VoicePlayer {
     const audio = entry.audio!
     audio.currentTime = 0
     audio.volume = Math.min(1, Math.max(0, this.volume()))
+    let release!: () => void
     const finished = new Promise<boolean>((resolve, reject) => {
       const cleanup = () => { audio.removeEventListener('ended', ended); audio.removeEventListener('error', failed) }
       const ended = () => { cleanup(); resolve(true) }
       const failed = () => { cleanup(); reject(new Error('播放失败，点击重试')) }
-      this.release = () => { cleanup(); resolve(false) }
+      release = () => { cleanup(); resolve(false) }
       audio.addEventListener('ended', ended)
       audio.addEventListener('error', failed)
     })
+    this.release = release
     try {
-      await audio.play()
+      const playing = audio.play().then(() => { if (token === this.generation) this.notify() })
+      const [, ended] = await Promise.all([playing, finished])
+      return ended && token === this.generation
     } catch (error) {
-      this.release?.()
-      this.release = undefined
       throw error instanceof DOMException && error.name === 'NotAllowedError' ? new Error('浏览器不让播放声音，再点一次') : error
-    }
-    if (token !== this.generation) return false
-    this.notify()
-    try {
-      return await finished
     } finally {
-      if (token === this.generation) this.release = undefined
+      release()
+      if (this.release === release) this.release = undefined
     }
   }
 

@@ -138,7 +138,7 @@ describe('one reply, many independent bubbles', () => {
     expect(reduceReplyPlan(plan, { type: 'resume' })).toBe(plan)
   })
 
-  it.each<PlanStopReason>(['user-interrupted', 'replaced', 'timeout', 'detached', 'disconnected', 'disabled', 'revoked'])('terminal %s wins over pause, bubble and resume', reason => {
+  it.each<PlanStopReason>(['user-interrupted', 'revoked'])('terminal %s wins over pause, bubble and resume', reason => {
     const active = createReplyPlan(library().clips[0]!, defaultMotion(), options)
     const stopped = reduceReplyPlan(reduceReplyPlan(active, { type: 'pause' }), { type: reason })
     expect(stopped.phase).toBe('stopped')

@@ -20,6 +20,7 @@ export interface QqbotSegments {
   register(hooks: SegmentHooks): () => void
   /** 暂停这个会话的逐段显示，返回恢复函数。调用方插件停用时自动恢复。 */
   pause(session: string): () => void
+  received(session: string): ReadonlyMap<string, number>
 }
 
 declare module '@deepseek-ai/cordis' {
@@ -47,6 +48,8 @@ export class SegmentsService extends Service implements QqbotSegments {
     const clock = this.clock
     return this.ctx.effect(() => clock.register(hooks), 'qqbotSegments: hooks')
   }
+
+  received(session: string) { return this.clock.received(session) }
 
   pause(session: string): () => void {
     const clock = this.clock

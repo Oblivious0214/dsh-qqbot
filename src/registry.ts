@@ -5,6 +5,7 @@
 
 import type { MotionAction, MotionRange, RoleProactivity, RoleProactivityTexts } from './library-types.ts'
 import type { DynamicsPublic } from './role-dynamics/api-types.ts'
+import type { BackgroundReplyHandle, BackgroundReplyHooks } from './auto-reply/background.ts'
 
 /** 组装提示词时所属的 qqbot 会话。 */
 export interface QqbotSession {
@@ -39,13 +40,17 @@ export interface QqbotRoleInfo {
 
 /** 外部插件通过 `ctx.inject(['qqbot'], ...)` 可选接入的接口。 */
 export interface QqbotRegistry {
+  /** Acquires an optional host clock for one QQ session. Release on stop. */
+  openAutoReply(session: string, hooks: BackgroundReplyHooks): BackgroundReplyHandle
+  /** 手动试听当前会话角色的已保存音色，共用 QQ Bot 的语音设置。 */
+  speakRole?(session: QqbotSession, text: string, signal?: AbortSignal): Promise<{ bytes: Uint8Array; mime: string; volume: number }>
   readonly dynamics: DynamicsPublic
   /** 在外部槽位登记一段规则，返回 disposer。 */
   extension(entry: QqbotExtensionEntry): () => void
   /** 写入运行时状态，进入 `qqbot:runtime` context，返回 disposer。 */
   runtime(name: string, text: QqbotText): () => void
   /** 会话当前的角色；没有角色时为空。每次现读，换角色、改角色卡后立即反映。 */
-  role(session: QqbotSession): QqbotRoleInfo | undefined
+  role(session: QqbotSession, options?: { boundOnly?: boolean }): QqbotRoleInfo | undefined
 }
 
 /** 登记来源：登记它的插件名，供提示词查看器显示。取不到时为空。 */
@@ -61,7 +66,7 @@ export interface QqbotRegistrySnapshot {
 const NAME_PATTERN = /^[a-z0-9][a-z0-9-]*$/
 
 /** 登记部分；`role()` 由 QqbotService 按角色库实现。 */
-export class QqbotRegistryStore implements Omit<QqbotRegistry, 'role' | 'dynamics'> {
+export class QqbotRegistryStore implements Omit<QqbotRegistry, 'role' | 'dynamics' | 'openAutoReply'> {
   private readonly extensions = new Map<string, QqbotExtensionEntry & QqbotSource>()
   // 值包一层对象，旧 disposer 才不会误删同名同文本的新登记。
   private readonly runtimes = new Map<string, { readonly text: QqbotText } & QqbotSource>()

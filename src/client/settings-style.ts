@@ -26,6 +26,11 @@ ${ROOT} .qq-settings-fold > summary::-webkit-details-marker { display: none; }
 ${ROOT} .qq-settings-fold > summary::before { content: '›'; flex: none; font-size: 18px; line-height: 1; transition: transform .12s; }
 ${ROOT} .qq-settings-fold[open] > summary::before { transform: rotate(90deg); }
 ${ROOT} .qq-settings-card { border: 1px solid var(--dsw-alias-border-l2); border-radius: 12px; padding: 12px; min-width: 0; }
+.dsh-qqbot-library .qq-lora-item { margin-block: 6px; }
+.dsh-qqbot-library .qq-lora-toggle { display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow-wrap: anywhere; }
+.dsh-qqbot-library .qq-lora-toggle input[type="checkbox"] { margin: 0; }
+.dsh-qqbot-library .qq-lora-item > :not(:first-child) { margin-inline-start: 22px; }
+.dsh-qqbot-library .qq-lora-search { border-top: 1px solid var(--dsw-alias-border-l2); padding-top: 8px; }
 .dsh-qqbot-library .ql-tabs { flex-wrap: nowrap; overflow-x: auto; min-width: 0; padding: 2px 2px 6px; scrollbar-width: thin; }
 .dsh-qqbot-library .ql-tabs > button { flex: none; white-space: nowrap; }
 .dsh-qqbot-library .ql-role-nav { display: flex; flex: none; gap: 8px; border-bottom: 1px solid var(--dsw-alias-border-l2); padding-bottom: 8px; }
@@ -73,7 +78,6 @@ ${ROOT} .qq-settings-card { border: 1px solid var(--dsw-alias-border-l2); border
   .dsh-qqbot-library .ql-chat-assist .qq-section { padding: 14px; }
 }
 .dsh-qqbot-library .ql-appearance .ql-palettes { grid-template-columns: repeat(6, minmax(0, 110px)); }
-.dsh-qqbot-library .qv-page { gap: 12px; }
 .dsh-qqbot-library .qv-section { gap: 10px; padding-bottom: 12px; }
 .dsh-qqbot-library .qv-fields { gap: 12px; }
 .dsh-qqbot-library .qv-section > .qv-fields { flex-direction: row; flex-wrap: wrap; gap: 12px 24px; }

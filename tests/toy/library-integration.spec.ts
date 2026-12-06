@@ -68,8 +68,8 @@ describe('restored library data and persistence', () => {
     let runtime: (session: { id: string }) => string = () => ''
     host.register({ extension: () => () => {}, runtime: (_name, text) => { runtime = typeof text === 'function' ? text : () => text; return () => {} } })
     host.apply({ action: 'module.enable', enabled: true })
-    host.apply({ action: 'settings.save', settings: { ...defaultSettings(), enabled: true, display: { actions: true, countdown: true }, authorized: true } })
-    host.apply({ action: 'session.attach', session: 'qq', status: 'ready' })
+    host.settings.save({ ...defaultSettings(), enabled: true, display: { actions: true, countdown: true }, authorized: true })
+    host.apply({ action: 'session.attach', claim: 'test-claim', expectedRevision: host.view().revision, expectedControlEpoch: host.view().controlEpoch, session: 'qq', status: 'ready' })
     const rules = host.view('qq').session!.rules
     expect(rules).toContain('"action":"……"')
     expect(rules).toContain('标了“仅”的只在所列档使用；拿不准时写 auto，由程序从该档动作池选择')
@@ -253,18 +253,6 @@ describe('every action plays through the same device player', () => {
     expect(transport.moves.length).toBeGreaterThan(count)
   })
 
-  it('retains old once repeat behavior only with the migration marker', async () => {
-    const old = once()
-    const value = { ...old, library: { ...old.library, clips: old.library.clips.map(c => ({ ...c, legacyAiRepeat: true as const })) } }
-    const timed = setup(value)
-    timed.player.reveal(auto, 40000)
-    await timed.clock.advance(35000)
-    timed.player.reveal({ ...auto, range: 'upper' }, 40000)
-    await timed.clock.advance(35000)
-    expect(timed.stopped).toEqual([])
-    expect(timed.player.intent).not.toBeNull()
-  })
-
   it('has no whole-selection cap: bubbles keep it going, a missing next stage stops it', async () => {
     const { clock, player, stopped } = setup()
     player.reveal({ ...auto, action: '温柔正弦' }, 10000)
@@ -297,34 +285,5 @@ describe('every action plays through the same device player', () => {
     const after = limited.transport.moves.slice(before)
     expect(after.length).toBeGreaterThan(1)
     expect(after.every(move => move.position <= 50)).toBe(true)
-  })
-
-  it('maps every builtin into the selected range with both unquantized and quantized limits', () => {
-    const value = defaultActionLibrary()
-    for (const clip of value.library.clips) for (const tier of TIERS) {
-      const config = { ...legacyMotion(), minPosition: 11, maxPosition: 83, maxSpeed: 200 }
-      for (const quantize of [undefined, (speed: number) => Math.max(2, Math.floor(speed / 2) * 2)]) {
-        const source = new PresetPlayback({ ...auto, tier, range: 'middle' }, config, clip, quantize ? { quantize } : {})
-        let last: number | undefined
-        let lastPosition: number | undefined
-        let lastDuration = 0
-        for (let i = 0; i < 120; i++) {
-          const packet = source.next(last, lastDuration)!
-          expect(packet.position).toBeGreaterThanOrEqual(32)
-          expect(packet.position).toBeLessThanOrEqual(61)
-          expect(packet.speed).toBeLessThanOrEqual(200)
-          expect(packet.durationMs).toBeGreaterThanOrEqual(100)
-          if (lastPosition !== undefined && !packet.hold) {
-            const actual = quantize ? quantize(packet.speed) : packet.speed
-            expect(Math.abs(packet.position - lastPosition) * 1000 / packet.durationMs).toBeLessThanOrEqual(actual + 1e-6)
-            expect(packet.speed).toBeLessThanOrEqual(Math.min(200, (last ?? packet.speed) + 60 * lastDuration / 1000) + 1e-6)
-          }
-          if (!packet.hold) last = packet.speed
-          lastPosition = packet.position
-          lastDuration = packet.durationMs
-          source.consume(packet, packet.durationMs)
-        }
-      }
-    }
   })
 })

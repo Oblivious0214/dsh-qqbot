@@ -24,7 +24,7 @@ async function setup(patch: Partial<ToySettings> = {}) {
     post: async action => { posts.push(action); return host.view(host.apply(action)) },
   } })
   let hooks!: SegmentHooks
-  controller.connectSegments({ register: value => { hooks = value; return () => {} }, pause: () => () => {} })
+  controller.connectSegments({ received: () => new Map(), register: value => { hooks = value; return () => {} }, pause: () => () => {} })
   await controller.load(); await controller.attach('s1')
   controller.observeInput('s1', empty, '[]')
   const send = (text = '慢一点', requestId = 'one', session = 's1') => controller.observeInput(session, empty, JSON.stringify([{ requestId, text }]))

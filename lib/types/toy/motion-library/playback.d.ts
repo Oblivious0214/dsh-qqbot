@@ -25,7 +25,7 @@ export declare class PresetPlayback {
     private readonly cap;
     private readonly start;
     /** clip 由调用方从动作池选定（见 selectAction）；intent 只提供范围和速度档。 */
-    constructor(intent: Intent, config: MotionConfig, clip: MotionClip, profile: MotionProfile, adjust?: LiveAdjust, cursor?: PlaybackCursor);
+    constructor(intent: Intent, config: MotionConfig, clip: MotionClip, profile: MotionProfile, adjust?: LiveAdjust, cursor?: PlaybackCursor, originalTempo?: boolean);
     cursor(): PlaybackCursor;
     /** 完整走一遍的时长（不含进入包），按该档速度算，不含升速；有循环起点时也按整条轨迹算。 */
     get passMs(): number;

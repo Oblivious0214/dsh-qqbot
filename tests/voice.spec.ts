@@ -3,7 +3,7 @@ import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { BadRequest } from '../src/ui.ts'
 import { normalizeBaseUrl, normalizeProxyUrl, sniffAudio, synthesize, SynthError, type Fetch } from '../src/voice-engines.ts'
 import { applyVoiceAction, AudioCache, credentialKeyStore, Speaker, VoiceStore, voiceView, type KeyStore } from '../src/voice.ts'
@@ -199,6 +199,27 @@ describe('voice store', () => {
     expect(JSON.stringify(view)).not.toContain('sk-secret')
   })
 
+  it('keeps the engine id retryable across credential and config failures', async () => {
+    const { store, keys } = setup()
+    const engine = store.saveEngine({ name: 'Fish', kind: 'fish', config: { baseUrl: '', model: '' } })
+    const body = { action: 'engine.remove', id: engine.id }
+    await keys.write(engine.id, 'private')
+    await expect(applyVoiceAction(store, undefined, body)).rejects.toThrow('没能删除这个语音连接：保存的密钥暂时读不到或删不掉。连接还在，请稍后再试。')
+    const write = vi.spyOn(keys, 'write')
+    write.mockRejectedValueOnce(Error('private'))
+    await expect(applyVoiceAction(store, keys, body)).rejects.toThrow('没能删除这个语音连接：保存的密钥暂时读不到或删不掉。连接还在，请稍后再试。')
+    const remove = vi.spyOn(store, 'removeEngine')
+    remove.mockImplementationOnce(() => { throw Error('disk') })
+    await expect(applyVoiceAction(store, keys, body)).rejects.toThrow('disk')
+    expect(await keys.read(engine.id)).toBe('private')
+    remove.mockImplementationOnce(() => { throw Error('disk') })
+    write.mockImplementationOnce(async () => { keys.map.delete(engine.id) }).mockRejectedValueOnce(Error('private'))
+    await expect(applyVoiceAction(store, keys, body)).rejects.toThrow('没能删除这个语音连接，而且它的密钥已被清除、未能恢复。连接还在，请重新填写密钥或再试一次删除。')
+    expect(store.engine(engine.id)).toEqual(engine)
+    await applyVoiceAction(store, keys, body)
+    expect(store.engine(engine.id)).toBeUndefined()
+    expect(await keys.read(engine.id)).toBeUndefined()
+  })
   it('changes or removes a key only when asked', async () => {
     const { store, keys } = setup()
     const draft = { name: 'Fish', kind: 'fish', config: { baseUrl: '', model: '' } }
@@ -251,6 +272,27 @@ describe('speaker', () => {
     const voice = store.saveVoice({ name: '小雅', engine: engine.id, params })
     return { store, keys, engine, voice }
   }
+
+  it('previews the chosen role voice with shared cache, volume and enable setting', async () => {
+    const { store, keys, voice } = ready()
+    const { calls, impl } = fakeFetch()
+    const speaker = new Speaker(store, () => keys, new AudioCache(), impl)
+    store.saveSettings({ ...store.settings, enabled: false })
+    await expect(speaker.previewRole(voice.id, '试听')).rejects.toThrow('语音已关闭')
+    store.saveSettings({ ...store.settings, enabled: true, volume: 0.4 })
+    await expect(speaker.previewRole(undefined, '试听')).rejects.toThrow('选择音色')
+    expect(calls).toHaveLength(0)
+    const normal = await speaker.speak({ voice: voice.id, text: '试听' })
+    const preview = await speaker.previewRole(voice.id, '[qq]{"version":1,"stages":[{"text":"试听"}]}[/qq]')
+    expect(preview.volume).toBe(0.4)
+    expect(preview.mime).toMatch(/^audio\//)
+    expect(preview.bytes).toEqual(new Uint8Array(normal.bytes))
+    preview.bytes.fill(0)
+    expect(normal.bytes.some(byte => byte !== 0)).toBe(true)
+    expect(calls).toHaveLength(1)
+    store.removeVoice(voice.id)
+    await expect(speaker.previewRole(voice.id, '试听')).rejects.toThrow('音色已经删掉')
+  })
 
   it('gives each service its own tone directions, only for an enabled configured voice', () => {
     const { store, engine, voice } = ready()

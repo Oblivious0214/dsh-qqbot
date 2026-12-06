@@ -12,6 +12,7 @@ import { REPOSITORY, installUpdate, releaseUpdate, type NativeManager } from './
 const key = Symbol.for('dsh-qqbot.update.jobs')
 const globalJobs = globalThis as typeof globalThis & { [key]?: Map<string, Promise<void>> }
 const jobs = globalJobs[key] ??= new Map<string, Promise<void>>()
+export function pendingInstall(root: string) { return jobs.get(join(root, 'updates', 'state.json')) }
 const currentVersion = () => (JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }).version
 const runningVersion = currentVersion()
 
@@ -27,7 +28,7 @@ export const inject = ['qqbot', 'connection']
 export function apply(ctx: Context): void {
   const file = join(dataDir(), 'updates', 'state.json')
   const load = (): UpdateView => {
-    const saved = readJson(file, () => {}) as UpdateView | undefined
+    const saved = readJson(file, message => ctx.logger.warn(message)) as UpdateView | undefined
     const state = { ...saved, current: runningVersion }
     if (state.restart && saved?.current !== state.current) { state.restart = false; state.message = '升级已完成。' }
     if (state.busy && !jobs.has(file)) { state.busy = false; state.message = '上次升级被中断，请重新检查。' }
@@ -35,27 +36,47 @@ export function apply(ctx: Context): void {
   }
   const save = (state: UpdateView) => { writeJson(file, state); return state }
   let checking: Promise<UpdateView> | undefined
+  let controller: AbortController | undefined
+  let disposed = false
+  const invalidate = () => {
+    controller?.abort()
+    checking = undefined
+    controller = undefined
+  }
   const check = (force: boolean): Promise<UpdateView> => {
+    ctx.qqbot.maintenance.assertAvailable()
+    if (disposed) throw new Error('QQ Bot 数据操作已失效')
     if (checking) return checking
     const state = load()
     if (state.busy || !force && state.checked && Date.now() - state.checked < 86400000) return Promise.resolve(state)
-    checking = (async () => {
+    const owner = new AbortController()
+    controller = owner
+    const epoch = ctx.qqbot.maintenance.view().dataEpoch
+    checking = (async (): Promise<UpdateView> => {
       try {
         const response = await fetch(`https://api.github.com/repos/${REPOSITORY}/releases/latest`, {
-          headers: { accept: 'application/vnd.github+json', 'user-agent': 'dsh-qqbot' }, signal: AbortSignal.timeout(15000),
+          headers: { accept: 'application/vnd.github+json', 'user-agent': 'dsh-qqbot' }, signal: AbortSignal.any([owner.signal, AbortSignal.timeout(15000)]),
         })
-        if (response.status === 404) return save({ current: state.current, checked: Date.now(), message: '暂无正式发布版本。' })
+        if (response.status === 404) return { current: state.current, checked: Date.now(), message: '暂无正式发布版本。' }
         if (!response.ok) throw new Error(`检查更新失败（${response.status}），请稍后重试。`)
         const release = releaseUpdate(await response.json(), state.current)
-        return save({ current: state.current, checked: Date.now(), ...release ? { release, message: `发现新版本 ${release.version}` } : { message: '当前已是最新版本。' } })
-      } catch (error) { return save({ current: state.current, checked: Date.now(), message: error instanceof Error ? error.message : '检查更新失败。' }) }
-    })().finally(() => { checking = undefined })
+        return { current: state.current, checked: Date.now(), ...release ? { release, message: `发现新版本 ${release.version}` } : { message: '当前已是最新版本。' } }
+      } catch (error) { return { current: state.current, checked: Date.now(), message: error instanceof Error ? error.message : '检查更新失败。' } }
+    })().then(candidate => {
+      ctx.qqbot.maintenance.assertAvailable()
+      if (owner !== controller || epoch !== ctx.qqbot.maintenance.view().dataEpoch) throw new Error('QQ Bot 数据操作已失效')
+      return save(candidate)
+    }).finally(() => { if (owner === controller) { checking = undefined; controller = undefined } })
     return checking
   }
-  ctx.effect(() => { void check(false); return () => {} }, 'qqbot: check release on startup')
   ctx.effect(() => ctx.qqbot.maintenance.register({ prepare: () => {
     if (jobs.has(file)) throw new Error('正在升级，请完成后再清理数据。')
-  } }), 'qqbot: protect active update')
+    invalidate()
+  }, cache: invalidate }), 'qqbot: protect active update')
+  ctx.effect(() => {
+    void Promise.resolve().then(() => check(false)).catch(error => ctx.logger.warn(String(error)))
+    return () => { disposed = true; invalidate() }
+  }, 'qqbot: check release on startup')
   ctx.effect(() => ctx.connection.fetch.register({ path: UPDATE_PATH, methods: ['GET', 'POST'], requestBody: 'buffered',
     fetch: ctx.qqbot.maintenance.route(async request => {
       if (request.headers.has('x-qqbot-phone-proxy')) return Response.json({ message: '请在电脑上升级插件。' }, { status: 403 })

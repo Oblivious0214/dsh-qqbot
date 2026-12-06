@@ -1,7 +1,7 @@
-import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { SessionBindings } from '../src/bindings.ts'
 import { checkImageFile, outputSize } from '../src/client/images.ts'
 import { buildQqCss } from '../src/client/qq-style.ts'
@@ -13,8 +13,14 @@ import { RoleLibrary } from '../src/roles.ts'
 import { applyUiAction, BadRequest, decodeImage, imageResponse, UiStore, uiView } from '../src/ui.ts'
 import { DEFAULT_UI_SETTINGS, IMAGE_PATH, segmentDelay } from '../src/ui-types.ts'
 
+const tempDirs: string[] = []
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
 function setup() {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-qqbot-ui-'))
+  tempDirs.push(dir)
   const warn = () => {}
   const data = new QqbotData(new RoleLibrary(join(dir, 'roles'), warn), SessionBindings.at(dir, warn), JailbreakStore.at(dir, warn), warn)
   data.roles.save({ id: 'alice', name: '爱丽丝', description: '', persona: '设定。' }, true)
@@ -31,18 +37,6 @@ describe('ui settings', () => {
     expect(uiView(data, ui, undefined).settings).toEqual(DEFAULT_UI_SETTINGS)
     applyUiAction(data, ui, { action: 'settings.save', settings: { ...DEFAULT_UI_SETTINGS, palette: 'green', chatMaxWidth: 1000.4 } })
     expect(new UiStore(dir, () => {}).settings).toMatchObject({ palette: 'green', chatMaxWidth: 1000 })
-  })
-
-  it('migrates the old immersive preference and keeps independent switches after reload', () => {
-    const { dir, data, ui } = setup()
-    const { hideTools, hideCommands, hideStats, hideThinking, ...older } = DEFAULT_UI_SETTINGS
-    writeFileSync(join(dir, 'ui.json'), JSON.stringify({ ...older, immersive: false }))
-    const migrated = new UiStore(dir, () => {})
-    expect(migrated.settings).toMatchObject({ hideTools: false, hideCommands: false, hideStats: false, hideThinking: true })
-    applyUiAction(data, ui, { action: 'settings.save', settings: { ...older, immersive: false } })
-    expect(ui.settings.hideThinking).toBe(true)
-    applyUiAction(data, ui, { action: 'settings.save', settings: { ...migrated.settings, hideTools: true, hideThinking: false } })
-    expect(new UiStore(dir, () => {}).settings).toMatchObject({ hideTools: true, hideCommands: false, hideStats: false, hideThinking: false })
   })
 
   it('rejects invalid settings', () => {
@@ -67,31 +61,24 @@ describe('ui settings', () => {
     expect(new UiStore(dir, () => {}).settings.backgroundEnabled).toBe(true)
   })
 
-  it('keeps existing backgrounds enabled when reading or saving older settings', () => {
-    const { dir, data, ui } = setup()
-    const { backgroundEnabled: _enabled, ...older } = DEFAULT_UI_SETTINGS
-    writeFileSync(join(dir, 'ui.json'), JSON.stringify(older))
-    expect(new UiStore(dir, () => {}).settings.backgroundEnabled).toBe(true)
-    applyUiAction(data, ui, { action: 'settings.save', settings: older })
-    expect(ui.settings.backgroundEnabled).toBe(true)
-    expect(() => applyUiAction(data, ui, { action: 'settings.save', settings: { ...older, backgroundEnabled: 'yes' } })).toThrow(BadRequest)
-  })
-
   it('keeps the valid fields of a hand-edited file', () => {
     const { dir } = setup()
     writeFileSync(join(dir, 'ui.json'), JSON.stringify({ palette: 'black', chatMaxWidth: 'wide', bubbleTail: false }))
     expect(new UiStore(dir, () => {}).settings).toEqual({ ...DEFAULT_UI_SETTINGS, palette: 'black', bubbleTail: false })
   })
 
-  it('drops old interval settings when loading and saving', () => {
-    const { dir, data } = setup()
-    const oldSettings = { ...DEFAULT_UI_SETTINGS, palette: 'black', intervalMethod: 'random', intervalSpeed: 143, intervalMin: 0, intervalMax: 0, logBase: 1.1 }
-    writeFileSync(join(dir, 'ui.json'), JSON.stringify(oldSettings))
-    const ui = new UiStore(dir, () => {})
-    const expected = { ...DEFAULT_UI_SETTINGS, palette: 'black' }
-    expect(ui.settings).toEqual(expected)
-    applyUiAction(data, ui, { action: 'settings.save', settings: oldSettings })
-    expect(JSON.parse(readFileSync(join(dir, 'ui.json'), 'utf8'))).toEqual({ version: 1, ...expected })
+  it('hides image prompt copying by default and persists an explicit opt-in', () => {
+    const { dir, data, ui } = setup()
+    expect(ui.settings.hideImagePromptCopy).toBe(true)
+    const { hideImagePromptCopy: _hidden, ...older } = DEFAULT_UI_SETTINGS
+    writeFileSync(join(dir, 'ui.json'), JSON.stringify(older))
+    const reloaded = new UiStore(dir, () => {})
+    expect(reloaded.settings.hideImagePromptCopy).toBe(true)
+    expect(() => applyUiAction(data, reloaded, { action: 'settings.save', settings: {
+      ...older, hideImagePromptCopy: 'false',
+    } })).toThrow(BadRequest)
+    applyUiAction(data, reloaded, { action: 'settings.save', settings: { ...older, hideImagePromptCopy: false } })
+    expect(new UiStore(dir, () => {}).settings.hideImagePromptCopy).toBe(false)
   })
 
   it('defaults a missing typing speed and rejects invalid ones', () => {
@@ -295,8 +282,8 @@ describe('segment delay', () => {
 describe('qq style', () => {
   it('scopes every rule under [data-qqbot]', () => {
     const css = buildQqCss({ ...DEFAULT_UI_SETTINGS, avatars: true, bubbleTail: true, hideTools: true }, 1)
-    // 去掉 @keyframes 块和 @media 外壳，剩下的每条规则的每个选择器都要在 qqbot 节点下。
-    const flat = css.replace(/@keyframes[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}/g, '').replace(/@media[^{]*\{/g, '')
+    // 去掉动画和条件块外壳，每个样式选择器都要在 qqbot 节点下。
+    const flat = css.replace(/@keyframes[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}/g, '').replace(/@(?:media|container)[^{]*\{/g, '')
     const selectors = [...flat.matchAll(/([^{}]+)\{[^{}]*\}/g)].flatMap(match => match[1]!.split(','))
       .map(selector => selector.replace(/\/\*[\s\S]*?\*\//g, '').trim()).filter(Boolean)
     expect(selectors.length).toBeGreaterThan(20)
@@ -308,21 +295,6 @@ describe('qq style', () => {
     const before = [...css.matchAll(/([^{}]+)\{[^{}]*--qqbot-initial/g)].map(match => match[1]!.trim())
     expect(before).toHaveLength(1)
     expect(before[0]).toContain('[data-qqbot-reply][data-qqbot-role]')
-  })
-
-  it('controls each immersive feature independently', () => {
-    const off = { ...DEFAULT_UI_SETTINGS, hideTools: false, hideCommands: false, hideStats: false, hideThinking: false }
-    const tools = buildQqCss({ ...off, hideTools: true }, undefined)
-    expect(tools).toContain("turn-process'")
-    expect(tools).not.toContain("kind='command'")
-    expect(tools).not.toContain("[data-clock='end']")
-    const commands = buildQqCss({ ...off, hideCommands: true }, undefined)
-    expect(commands).toContain("kind='command'")
-    expect(commands).not.toContain("turn-process'")
-    const thinking = buildQqCss({ ...off, hideThinking: true }, undefined)
-    expect(thinking).toContain("[data-chat-running]::after { content: '对方输入中…'")
-    expect(thinking).toContain("[data-process-activity='thinking']")
-    expect(buildQqCss(off, undefined)).not.toContain('对方输入中…')
   })
 
   it('follows the switches', () => {

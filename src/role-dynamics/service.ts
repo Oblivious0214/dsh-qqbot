@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHmac, randomUUID } from 'node:crypto'
 import { planEvolution } from './evolution.ts'
 import { anchor, completed, digest, matches, prefixes, successfulCall, turnEnd, validStateCall, type Anchor, type HistoryCut, type HistoryView } from './history.ts'
 import { projectModel } from './projection.ts'
@@ -31,7 +31,7 @@ interface Evolution { from: string; to: string; renames: Record<string, string> 
 interface Journal { version: 1; roleId: string; configs: Record<string, RoleDynamicsConfig>; evolutions: Evolution[]; progress: Progress[]; nextOrder: number; pendingConfigRevision?: string }
 export interface DynamicsOptions {
   store: JournalStore; history: HistoryView; config(roleId: string): unknown | undefined
-  isSelected(target: Target): boolean; epoch: string; clock?: () => number; id?: () => string
+  isSelected(target: Target): boolean; epoch: string | (() => string); clock?: () => number; id?: () => string
 }
 export interface RolePersistencePort {
   guard(): void
@@ -53,7 +53,8 @@ const targetKey = (target: Target) => digest([target.sessionId, target.roleId])
 
 /** No host imports. All mutations reload the authoritative journal inside the queue. */
 export class RoleDynamicsService {
-  private epoch: string
+  private epochValue: DynamicsOptions['epoch']
+  private get epoch(): string { return typeof this.epochValue === 'function' ? this.epochValue() : this.epochValue }
   private disposed = false
   private lifecycle = 0
   private queue: Promise<unknown> = Promise.resolve()
@@ -61,14 +62,16 @@ export class RoleDynamicsService {
   private readonly blockedRoles = new Set<string>()
   private readonly knownRoles = new Set<string>()
   private readonly sources = new Map<string, Source>()
-  private readonly handles = new Map<string, { target: Target; turnId: string; generation: string; lifecycle: number }>()
+  private readonly handleSecret = randomUUID()
+  private readonly invalidations = new Map<string, number>()
+  private readonly receipts = new Map<string, CommitResult>()
   // Retain a failed stop write in memory; every recovery/fork load reapplies it
   // until a later successful journal write persists the revocation.
   private readonly stoppedTurns = new Set<string>()
   private readonly listeners = new Map<string, Set<(snapshot: Snapshot) => void>>()
   private ai: SourceHandle
   constructor(private readonly options: DynamicsOptions) {
-    this.epoch = options.epoch; this.ai = this.source('ai', 'AI', 'ai')
+    this.epochValue = options.epoch; this.ai = this.source('ai', 'AI', 'ai')
   }
   private id() { return (this.options.id ?? randomUUID)() }
   private now() { return (this.options.clock ?? Date.now)() }
@@ -89,7 +92,7 @@ export class RoleDynamicsService {
     this.sources.set(handle.token, { identity, kind, active: true }); return handle
   }
   /** Called by trusted owner/host adapters; never expose source registration over model/HTTP JSON. */
-  createOwnerSource(): SourceHandle { this.guard(this.epoch, this.lifecycle); return this.source('owner', '用户', 'owner') }
+  createOwnerSource(): SourceHandle { if (this.disposed) fail('$.lifecycle', '操作已失效', 'stale'); return this.source('owner', '用户', 'owner') }
   registerSource(pluginIdentity: string, displayName: string): { handle: SourceHandle; dispose: () => void } {
     this.guard(this.epoch, this.lifecycle)
     const identity = normalizeName(pluginIdentity); const name = normalizeName(displayName)
@@ -360,20 +363,25 @@ export class RoleDynamicsService {
         turn = { id: this.id(), start: anchor(ctx.cut, 'after', turnStart), snapshot, config: clone(ctx.config), projection: projectModel(ctx.config, snapshot.values), candidates: [] }
         ctx.progress.turns.push(turn); this.save(ctx.journal)
       }
-      const old = [...this.handles].find(([, entry]) => entry.turnId === turn!.id && entry.generation === ctx.progress.generation && entry.lifecycle === this.lifecycle)
-      const token = old?.[0] ?? this.id()
-      this.handles.set(token, { target: clone(target), turnId: turn.id, generation: ctx.progress.generation, lifecycle: this.lifecycle })
+      const token = this.turnToken(target, turn.id, ctx.progress.generation)
       return freeze({ token, snapshot: clone(turn.snapshot), projection: clone(turn.projection), source: this.ai })
     })
   }
+  private turnToken(target: Target, turnId: string, generation: string): string {
+    const key = JSON.stringify([target.roleId, target.sessionId, turnId, generation, this.lifecycle,
+      this.invalidations.get('role:' + target.roleId), this.invalidations.get(targetKey(target)), this.epoch])
+    return turnId + '.' + createHmac('sha256', this.handleSecret).update(key).digest('hex')
+  }
   private resolve(handle: TurnHandle) {
-    const entry = this.handles.get(handle.token)
-    if (!entry || entry.lifecycle !== this.lifecycle) return fail('$.turn', '轮次句柄已失效', 'stale')
-    const journal = this.load(entry.target.roleId)
-    const progress = journal.progress.findLast(item => item.sessionId === entry.target.sessionId)
-    const turn = progress?.turns.find(item => item.id === entry.turnId)
-    if (!progress || progress.generation !== entry.generation || !turn) return fail('$.turn', '进度代次已变化', 'stale')
-    return { ...entry, journal, progress, turn }
+    const { sessionId, roleId, generation } = handle.snapshot
+    const target = { sessionId, roleId }
+    const turnId = handle.token.slice(0, handle.token.lastIndexOf('.'))
+    if (handle.token !== this.turnToken(target, turnId, generation)) return fail('$.turn', '轮次句柄已失效', 'stale')
+    const journal = this.load(roleId)
+    const progress = journal.progress.findLast(item => item.sessionId === sessionId)
+    const turn = progress?.turns.find(item => item.id === turnId)
+    if (!progress || progress.generation !== generation || !turn) return fail('$.turn', '进度代次已变化', 'stale')
+    return { target, turnId, generation, journal, progress, turn }
   }
   private changes(config: RoleDynamicsConfig, operation: Operation, kind: Source['kind']): Operation['changes'] {
     if (!Array.isArray(operation.changes) || !operation.changes.length || operation.changes.length > 32) return fail('$.changes', '需要 1–32 项更新')
@@ -436,7 +444,13 @@ export class RoleDynamicsService {
       }
       if (!ctx || ctx.progress.generation !== entry.generation) return fail('$.turn', '轮次已失效', 'stale')
       const turn = ctx.progress.turns.find(item => item.id === entry.turnId)!
-      return freeze(clone(turn.result ?? { status: 'pending' as const, snapshot: this.current(ctx.journal, ctx.progress, ctx.cut, ctx.config) }))
+      if (!turn.result) return freeze({ status: 'pending' as const, snapshot: this.current(ctx.journal, ctx.progress, ctx.cut, ctx.config) })
+      const prior = this.receipts.get(handle.token)
+      if (prior) return prior
+      const result = freeze(clone(turn.result))
+      this.receipts.set(handle.token, result)
+      if (this.receipts.size > 128) this.receipts.delete(this.receipts.keys().next().value!)
+      return result
     })
   }
   commit(target: Target, operation: Operation): Promise<CommitResult> {
@@ -560,10 +574,13 @@ export class RoleDynamicsService {
   /** Trusted data-layer boundary: ROLE.md and journal recovery share the existing queue.
    * The scoped port expires before queued model/user operations can resume. */
   withRolePersistence<T>(roleId: string, body: (port: RolePersistencePort) => Promise<T>): Promise<T> {
+    return this.withRolesPersistence(portFor => body(portFor(roleId)))
+  }
+  withRolesPersistence<T>(body: (portFor: (roleId: string) => RolePersistencePort) => Promise<T>): Promise<T> {
     return this.run(async () => {
       let active = true
       const guard = () => { this.guard(); if (!active) fail('$.transaction', '事务句柄已失效', 'stale') }
-      const port: RolePersistencePort = {
+      const portFor = (roleId: string): RolePersistencePort => ({
         guard,
         prepare: () => { guard(); return this.preparePersistence(roleId, guard) },
         plan: (next, renames = {}) => { guard(); return this.planConfiguration(roleId, next, renames) },
@@ -576,8 +593,8 @@ export class RoleDynamicsService {
         },
         restore: stamp => { guard(); this.options.store.restore(roleId, stamp, guard); this.blockedRoles.delete(roleId) },
         release: () => { guard(); this.blockedRoles.delete(roleId) },
-      }
-      try { return await body(port) } finally { active = false }
+      })
+      try { return await body(portFor) } finally { active = false }
     })
   }
   /** Freeze the operation boundary before any flush. Keep completed history recoverable
@@ -626,7 +643,9 @@ export class RoleDynamicsService {
     this.save(journal)
   }
   private invalidateHandles(roleId: string, sessionId?: string) {
-    for (const [token, entry] of this.handles) if (entry.target.roleId === roleId && (sessionId === undefined || entry.target.sessionId === sessionId)) this.handles.delete(token)
+    const key = sessionId === undefined ? 'role:' + roleId : targetKey({ roleId, sessionId })
+    this.invalidations.set(key, (this.invalidations.get(key) ?? 0) + 1)
+    this.receipts.clear()
   }
   /** Stop an adapter without discarding rounds already closed before unload. */
   invalidateOpenTarget(target: Target): void {
@@ -651,19 +670,20 @@ export class RoleDynamicsService {
     }
     this.save(journal)
   }
-  clearCaches() { this.guard(this.epoch, this.lifecycle) /* Derived projections are not cached; durable receipts remain intact. */ }
+  clearCaches() { this.guard(this.epoch, this.lifecycle); this.receipts.clear() }
   invalidate(epoch: string) {
     // Maintenance is a synchronous new lifecycle, independent of an old awaiting task.
     const active = this.active; this.active = undefined
     try {
       for (const roleId of this.knownRoles) this.invalidateTarget(roleId)
     } finally {
-      this.epoch = epoch; this.lifecycle++; this.handles.clear(); this.sources.clear(); this.ai = this.source('ai', 'AI', 'ai'); this.active = active
+      if (typeof this.epochValue !== 'function') this.epochValue = epoch
+      this.lifecycle++; this.invalidations.clear(); this.receipts.clear(); this.sources.clear(); this.ai = this.source('ai', 'AI', 'ai'); this.active = active
     }
   }
   dispose() {
     if (this.disposed) return
-    this.lifecycle++; this.handles.clear(); this.listeners.clear(); this.sources.clear()
+    this.lifecycle++; this.invalidations.clear(); this.receipts.clear(); this.listeners.clear(); this.sources.clear()
     try {
       for (const roleId of this.knownRoles) {
         const journal = this.load(roleId); let changed = false

@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { basename, dirname, join } from 'node:path'
 import { writeJson, type Warn } from '../storage.ts'
 import { defaultActionLibrary } from './builtins.ts'
-import { parseActionLibrary, type ActionLibrary } from './config.ts'
+import { parseActionLibrary, parseRevision, type ActionLibrary } from './config.ts'
 import { parseFunscript, parseJson, record, SCRIPT_LIMITS, serializeFunscript } from './script.ts'
 
 const FORMAT = 'dsh-motion-library-files'
@@ -62,16 +62,21 @@ export class ActionLibraryStore {
     this.lastGood = undefined
     this.lastGoodText = undefined
     this.loadFailed = false
-    this.commit({ ...defaultActionLibrary(), revision: this.current.revision + 1 })
+    this.commit({ ...defaultActionLibrary(), revision: parseRevision(this.current.revision + 1) })
   }
 
   save(value: unknown): ActionLibrary {
     if (this.loadFailed) throw new Error('动作库及备份无法读取，原文件已保留，请先恢复文件或清理全部数据。')
-    const next = parseActionLibrary(value)
+    return this.saveParsed(parseActionLibrary(value))
+  }
+
+  /** 宿主内部使用；next 须来自当前请求的 parseActionLibrary。 */
+  saveParsed(next: ActionLibrary): ActionLibrary {
+    if (this.loadFailed) throw new Error('动作库及备份无法读取，原文件已保留，请先恢复文件或清理全部数据。')
     if (next.revision !== this.current.revision || this.readIndex(this.file) !== this.diskText) {
       throw new Error('动作库已在其他页面更新，请重新打开后编辑')
     }
-    return this.commit({ ...next, revision: next.revision + 1 })
+    return this.commit({ ...next, revision: parseRevision(next.revision + 1) })
   }
 
   private readIndex(file: string): string | undefined {
@@ -121,7 +126,7 @@ export class ActionLibraryStore {
       this.diskText = this.readIndex(this.file)
       this.lastGood = raw
       this.lastGoodText = text
-      this.commit(restored)
+      this.commit(parseActionLibrary(restored))
       this.warn('动作库已从上一份备份恢复。')
     } catch (error) {
       this.loadFailed = true
@@ -129,8 +134,7 @@ export class ActionLibraryStore {
     }
   }
 
-  private commit(value: ActionLibrary): ActionLibrary {
-    const parsed = parseActionLibrary(value)
+  private commit(parsed: ActionLibrary): ActionLibrary {
     mkdirSync(this.tracks, { recursive: true })
     const clips = parsed.library.clips.map(({ points, ...metadata }) => {
       const text = serializeFunscript({ points })

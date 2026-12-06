@@ -18,7 +18,7 @@ export function parseReplyOptions(raw: string): readonly string[] {
   return new Set(replies).size === 3 ? replies : []
 }
 
-export interface SplitReplyOptions { body: string; replies: readonly string[] }
+interface SplitReplyOptions { body: string; replies: readonly string[] }
 /** Reserve a standalone suffix before rendering/voice/timing, including partial or invalid
  * metadata. Code fences and quoted examples stay ordinary content. Never edit durable history. */
 export function splitReplyOptions(source: string, running: boolean): SplitReplyOptions {

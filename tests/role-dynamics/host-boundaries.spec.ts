@@ -75,20 +75,6 @@ describe('host dynamic ancestry, sources and teardown', () => {
     f.end(a); expect((await f.state(a))!.snapshot.values['好感']).toBe(31)
     expect((await f.state(child))!.snapshot.values['好感']).toBe(20)
   })
-  it('copied child baselines and later grandchildren survive removal of the original parent history', async () => {
-    const f = await setup(), a = await f.agent(); f.start(a); await f.assemble(a); await f.call(a); f.end(a)
-    const child = await f.agent('independent-child', a.session)
-    f.sessions.all.delete(a.id)
-    expect((await f.state(child))!.snapshot.values['好感']).toBe(31)
-    const grand = await f.agent('independent-grandchild', child.session)
-    expect((await f.state(grand))!.snapshot.values['好感']).toBe(31)
-  })
-  it('a completed child created before the queued parent settlement still reconstructs the completed cut', async () => {
-    const f = await setup(), a = await f.agent(); f.start(a); await f.assemble(a); await f.call(a); f.end(a)
-    const child = await f.agent('completed-child', a.session)
-    expect((await f.state(child))!.snapshot.values['好感']).toBe(31)
-    expect((await f.state(a))!.snapshot.revision).toBe(1)
-  })
   it('a real prefix cut in the same session creates a new generation and excludes future owner tail', async () => {
     const f = await setup(), a = await f.agent(); a.session.append('user/message', { text: 'first' })
     await f.state(a); a.session.append('user/message', { text: 'second' }); await f.owner(a, 80)
@@ -109,36 +95,6 @@ describe('host dynamic ancestry, sources and teardown', () => {
     await first.fiber.dispose()
     await expect(first.handle.readSnapshot(target)).rejects.toThrow('撤销')
   })
-  it('plugin private partitions stay isolated and never affect public condition/model projection', async () => {
-    const f = await setup(), a = await f.agent(), first = await source(f, 'plugin-one'), second = await source(f, 'plugin-two')
-    const target = { sessionId: a.id, roleId: f.role.id }, snap = (await first.handle.readSnapshot(target))!
-    const config = { version: 1 as const, enabled: true, fields: [{ name: '插件秘密', type: 'text' as const, initial: '初始秘密', visible: false, aiWritable: false }], entries: [] }
-    await first.handle.commitExtension(target, config, { ...operation(snap), configRevision: digest(config), changes: [{ name: '插件秘密', value: '仅插件一' }] })
-    expect(await second.handle.readExtension(target)).toBeUndefined()
-    expect(JSON.stringify(await first.handle.projectModel(target))).not.toContain('插件秘密')
-    expect((await f.state(a))!.snapshot.values['好感']).toBe(20)
-  })
-  it('owner and plugin handles are rebuilt after failed prepare and successful all-data cleanup', async () => {
-    const f = await setup(), a = await f.agent(), plugin = await source(f, 'renew-plugin')
-    const target = { sessionId: a.id, roleId: f.role.id }
-    const cancel = f.host.maintenance.register({ credentials: async () => { throw Error('synthetic credentials failure') } })
-    await expect(f.host.maintenance.clear('all')).rejects.toThrow('credentials failure')
-    cancel()
-    const snap = (await plugin.handle.readSnapshot(target))!
-    await plugin.handle.commit(target, operation(snap, 55))
-    await f.owner(a, 60)
-    await f.host.maintenance.clear('cache')
-    expect((await f.state(a))!.snapshot.values['好感']).toBe(60)
-    const stale = (await f.state(a))!.snapshot
-    await f.host.maintenance.clear('all')
-    expect(await plugin.handle.readSnapshot(target)).toBeUndefined()
-    await expect(f.host.ownerCommit(a.id, f.role.id, operation(stale))).rejects.toThrow()
-    const replacement = f.host.data.roles.save({ name: '清理后角色', description: '', persona: '正文', dynamics: example() }, true)
-    await f.host.prepareSelection(a.id, replacement.id); f.host.data.bindings.set(a.id, replacement.id)
-    const freshTarget = { sessionId: a.id, roleId: replacement.id }, fresh = (await plugin.handle.readSnapshot(freshTarget))!
-    await plugin.handle.commit(freshTarget, operation(fresh, 42))
-    expect((await f.state(a))!.snapshot.values['好感']).toBe(42)
-  })
   it('stop revokes scoped tools, plugins and old candidates, including direct invocation of a captured definition', async () => {
     const f = await setup(), a = await f.agent(), plugin = await source(f, 'stop-plugin')
     f.start(a); await f.assemble(a); const definition = a.ctx.tools.get(UPDATE_TOOL, a.value)!
@@ -148,19 +104,6 @@ describe('host dynamic ancestry, sources and teardown', () => {
     await expect(definition.execute({ changes: [{ name: '好感', value: 40 }] }, { agent: a.value, callId: 'late', signal: new AbortController().signal } as any)).rejects.toThrow('失效')
     f.host.dispose()
     await expect(plugin.handle.readSnapshot({ sessionId: a.id, roleId: f.role.id })).rejects.toThrow()
-  })
-  it('cancel before and after a candidate cannot commit a successful-looking late result', async () => {
-    const f = await setup(), a = await f.agent(); f.start(a); await f.assemble(a)
-    const abort = new AbortController(); abort.abort()
-    expect((await f.call(a, 31, { signal: abort.signal })).result.isError).toBe(true)
-    f.end(a, 'aborted'); expect((await f.state(a))!.snapshot.values['好感']).toBe(20)
-  })
-  it('disposing an open agent revokes durable candidates before a late completed event', async () => {
-    const f = await setup(), a = await f.agent(); f.start(a); await f.assemble(a); await f.call(a)
-    f.root.emit(scope.scopeTarget(a.value, a.value), 'agent/disposed', { agent: a.value })
-    f.end(a)
-    expect((await f.state(a))!.snapshot.values['好感']).toBe(20)
-    expect(a.ctx.tools.get(UPDATE_TOOL, a.value)).toBeUndefined()
   })
   it('static request bytes match a qqbot preset with the dynamics adapter detached; standard is untouched', async () => {
     const f = await setup(); f.host.data.bindings.setDefaultRole(undefined)

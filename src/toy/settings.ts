@@ -11,11 +11,11 @@ import { parseSafetyWords } from './core/safety-words.ts'
 import { parsePacing } from './core/pacing.ts'
 import { DEFAULT_BEHAVIOR, DEFAULT_PROACTIVITY_TEXTS, MAX_BEHAVIOR_LENGTH, MAX_PROACTIVITY_TEXT_LENGTH, type ProactivityTexts } from './core/rules.ts'
 import { PROACTIVITY_KEYS } from './core/safety.ts'
-import { isRecord, readJson, writeJson, type Warn } from './storage.ts'
+import { isRecord, quarantine, readJson, writeJson, type Warn } from './storage.ts'
 import { CLIMAX_PROMPT_KEYS, DEFAULT_CLIMAX_PROMPTS, MAX_CLIMAX_PROMPT_LENGTH, type ClimaxPrompts } from './climax-prompt.ts'
 
 export function defaultSettings(): ToySettings {
-  return { enabled: true, authorized: false, display: { actions: false, countdown: false }, motion: defaultMotion(), behavior: DEFAULT_BEHAVIOR, hotkey: NO_HOTKEY }
+  return { enabled: true, authorized: false, display: { actions: true, countdown: false }, motion: defaultMotion(), behavior: DEFAULT_BEHAVIOR, hotkey: NO_HOTKEY }
 }
 
 /** 只留和默认不同的档。没有这个字段时全用默认。 */
@@ -140,20 +140,50 @@ function withUsableHotkeys(saved: unknown, warn: Warn): unknown {
   return next
 }
 
-export class SettingsStore {
-  private current: ToySettings
+const SETTINGS_MIGRATION_VERSION = 1
 
-  constructor(private readonly file: string, warn: Warn) {
-    const saved = readJson(file, warn)
-    let settings = defaultSettings()
-    if (saved !== undefined) {
-      try {
-        settings = parseSettings(withUsableHotkeys(saved, warn))
-      } catch (error) {
-        warn(`toy-buttplug: ${file} 无效，按未授权的默认设置运行：${error instanceof Error ? error.message : String(error)}`)
+export class SettingsStore {
+  private current = defaultSettings()
+  private blocked = true
+  private migrationVersion = SETTINGS_MIGRATION_VERSION
+
+  constructor(private readonly file: string, private readonly warn: Warn) {
+    this.retryRead()
+  }
+
+  retryRead(): boolean {
+    if (!this.blocked) return false
+    try {
+      const saved = readJson(this.file, this.warn)
+      if (saved !== undefined) {
+        const stored = isRecord(saved) ? saved : undefined
+        const version = stored?.['migrationVersion']
+        const migrated = typeof version === 'number' && Number.isSafeInteger(version) && version >= SETTINGS_MIGRATION_VERSION
+        const display = stored?.['display']
+        // 部分旧文件只存了倒计时偏好，缺少动作偏好时沿用原先的隐藏口径。
+        const legacy = !migrated && isRecord(display) && display['actions'] === undefined
+          ? { ...stored, display: { ...display, actions: false } } : saved
+        let next: ToySettings | undefined
+        try { next = parseSettings(withUsableHotkeys(legacy, this.warn)) }
+        catch { quarantine(this.file, this.warn) }
+        if (next !== undefined) {
+          if (migrated) this.migrationVersion = version
+          else {
+            if (stored?.['enabled'] === true && next.authorized) {
+              next = { ...next, display: { actions: true, countdown: next.display?.countdown ?? false } }
+            }
+            // 迁移写入失败时保留有效原文件，继续阻止保存，等下一次读取重试。
+            writeJson(this.file, { ...next, migrationVersion: this.migrationVersion })
+          }
+          this.current = next
+        }
       }
+      this.blocked = false
+      return true
+    } catch (error) {
+      this.warn(String(error))
+      return false
     }
-    this.current = settings
   }
 
   static at(dir: string, warn: Warn): SettingsStore {
@@ -168,8 +198,14 @@ export class SettingsStore {
 
   /** 校验后写盘。不合法时抛出，原设置不变。 */
   save(value: unknown): ToySettings {
-    const next = parseSettings(value)
-    writeJson(this.file, next)
+    if (this.blocked) throw new Error('联动设置尚未就绪')
+    return this.saveParsed(parseSettings(value))
+  }
+
+  /** 宿主内部使用；next 须来自当前请求的 parseSettings。 */
+  saveParsed(next: ToySettings): ToySettings {
+    if (this.blocked) throw new Error('联动设置尚未就绪')
+    writeJson(this.file, { ...next, migrationVersion: this.migrationVersion })
     this.current = next
     return next
   }

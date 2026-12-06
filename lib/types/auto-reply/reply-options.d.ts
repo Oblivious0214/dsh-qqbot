@@ -2,7 +2,7 @@
 export declare const OPTIONS_OPEN = "[qq-replies]";
 export declare const OPTIONS_CLOSE = "[/qq-replies]";
 export declare function parseReplyOptions(raw: string): readonly string[];
-export interface SplitReplyOptions {
+interface SplitReplyOptions {
     body: string;
     replies: readonly string[];
 }
@@ -17,3 +17,4 @@ export declare function projectReplyOptions<T extends {
     blocks: readonly T[];
     replies: readonly string[];
 };
+export {};

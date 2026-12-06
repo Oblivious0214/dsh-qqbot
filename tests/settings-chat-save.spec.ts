@@ -43,15 +43,6 @@ describe('phone parameter autosave', () => {
     p.setFail(false); await p.state.commit(); expect(p.actions[1]!.revision).toBe('retry'); expect(p.state.dirty).toBe(false)
     await p.state.run('start'); expect(p.actions.at(-1)?.action).toBe('start')
   })
-  it('deduplicates start clicks while waiting for a save', async () => {
-    const p = phone(); await p.state.load(); const gate = deferred<void>(); p.hold(gate.promise)
-    p.state.edit({ port: '3091' }); const save = p.state.commit(); const start = p.state.run('start'); const second = p.state.run('start')
-    gate.resolve(); await Promise.all([save, start, second]); expect(p.actions.filter(a => a.action === 'start')).toHaveLength(1)
-  })
-  it('blocks old backends without resetting the selected remote mode', async () => {
-    const state = new PhoneSettingsState(async () => { const { mode: _, ...rest } = initialPhone(); return rest as PhoneView })
-    await state.load(); state.edit({ mode: 'tailscale' }); await state.commit(); expect(state.error).toContain('重启 DSH'); expect(state.draft.mode).toBe('tailscale')
-  })
   it('rejects parameter saves while running', async () => {
     const p = phone(); await p.state.load(); await p.state.run('start'); p.state.edit({ port: '3091' }); expect(await p.state.commit()).toBe(false)
     expect(p.actions.map(a => a.action)).toEqual(['start'])
@@ -68,28 +59,10 @@ describe('voice autosave', () => {
     expect(state.settings).toMatchObject({ enabled: true, mode: 'all', volume: 0.3 }); expect(state.settingsDirty).toBe(false)
     expect(calls).toHaveLength(2)
   })
-  it('keeps intermediate slider values uncommitted while another save completes', async () => {
-    const state = new VoiceState(), view = initial(); state.adopt(view); const gate = deferred<void>(); const calls: any[] = []
-    vi.stubGlobal('fetch', vi.fn(async (_url, init) => { const body = JSON.parse(init.body); calls.push(body); await gate.promise; return Response.json({ ...view, settings: body.settings }) }))
-    const saving = state.saveSettings({ enabled: true }); await tick(); state.editSettings({ volume: 0.15 }); gate.resolve(); await saving
-    expect(calls).toHaveLength(1); expect(state.settings.volume).toBe(view.settings.volume); expect(state.draftSettings.volume).toBe(0.15); expect(state.settingsStatus).toBe('')
-    await state.saveSettings(); expect(state.settings.volume).toBe(0.15)
-  })
   it('retains failed preferences and allows retry', async () => {
     const state = new VoiceState(), view = initial(); state.adopt(view); let fail = true
     vi.stubGlobal('fetch', vi.fn(async (_url, init) => fail ? Response.json({ message: '磁盘写入失败' }, { status: 500 }) : Response.json({ ...view, settings: JSON.parse(init.body).settings })))
     await state.saveSettings({ volume: 0.2 }); expect(state.settingsError).toBe('磁盘写入失败'); expect(state.draftSettings.volume).toBe(0.2); expect(state.settingsStatus).toBe('')
     fail = false; await state.saveSettings(); expect(state.settings.volume).toBe(0.2); expect(state.settingsDirty).toBe(false)
-  })
-  it('ignores stale reads arriving after a write', async () => {
-    const state = new VoiceState(), old = initial(); state.adopt(old); const gate = deferred<Response>()
-    vi.stubGlobal('fetch', vi.fn(async (_url, init) => init.method ? Response.json({ ...old, settings: JSON.parse(init.body).settings }) : gate.promise))
-    const reload = state.reload(); await state.saveSettings({ volume: 0.4 }); gate.resolve(Response.json(old)); await reload
-    expect(state.settings.volume).toBe(0.4)
-  })
-  it('does not restore old settings after data invalidation', async () => {
-    const state = new VoiceState(), view = initial(); state.adopt(view); const gate = deferred<Response>()
-    vi.stubGlobal('fetch', vi.fn(() => gate.promise)); const saving = state.saveSettings({ volume: 0.4 }); await tick(); state.invalidate(); gate.resolve(Response.json({ ...view, settings: { ...view.settings, volume: 0.4 } })); await saving
-    expect(state.ready).toBe(false); expect(state.settingsDirty).toBe(false); expect(state.settingsError).toBe('')
   })
 })

@@ -23,6 +23,15 @@ export const ROLE_CHIP_CSS = `
 .${ROLE_CHIP_CLASS} .qr-trigger { appearance: none; display: inline-flex; align-items: center; gap: 4px; min-width: 0; max-width: 200px; min-height: 28px; padding: 0 8px;
   border: 0; border-radius: var(--dsw-radius-sm, 8px); background: transparent; color: var(--dsw-alias-label-primary); font: inherit; font-size: 13px; line-height: 20px; font-weight: 500; white-space: nowrap; cursor: pointer; }
 .${ROLE_CHIP_CLASS}[data-place="input"] .qr-trigger { min-height: 30px; color: var(--dsw-alias-label-secondary); font-weight: 400; }
+@container (max-width: 380px) {
+  .${ROLE_CHIP_CLASS}[data-place="input"] .qr-trigger { max-width: 100px; }
+}
+@container (max-width: 340px) {
+  .${ROLE_CHIP_CLASS}[data-place="input"] .qr-trigger {
+    min-width: 44px; max-width: 56px; min-height: 44px; padding-inline: 4px; justify-content: center;
+  }
+  .${ROLE_CHIP_CLASS}[data-place="input"] .qr-trigger > svg { display: none; }
+}
 .${ROLE_CHIP_CLASS} .qr-trigger[aria-expanded="true"] { background: var(--dsw-alias-interactive-bg-hover); }
 @media (hover: hover) { .${ROLE_CHIP_CLASS} .qr-trigger:not(:disabled):hover { background: var(--dsw-alias-interactive-bg-hover); } }
 .${ROLE_CHIP_CLASS} .qr-trigger:disabled { cursor: default; color: var(--dsw-alias-label-quaternary); }

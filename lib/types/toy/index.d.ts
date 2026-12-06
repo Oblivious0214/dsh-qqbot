@@ -77,7 +77,9 @@ export declare class ToyHost {
     private registration;
     private registry;
     private conflict;
+    private settingsRevision;
     private revision;
+    private cancelledAt;
     private controlEpoch;
     private disposed;
     private readonly listeners;
@@ -91,7 +93,7 @@ export declare class ToyHost {
     constructor(dir: string, warn: (message: string) => void, legacyActive?: () => boolean);
     /** 会话当前的角色。未设置或不认识的档位按低自主性处理，不认识的偏好丢掉。 */
     private roleOf;
-    view(session: string | undefined): ToyView;
+    view(session?: string): ToyView;
     /** 原子领取首次介绍，多个页面同时打开时仅有一个页面展示。 */
     openPromotion(): ToyView;
     /** 执行一个操作，返回操作涉及的会话 id。格式错误抛 BadRequest，操作失败抛 Error。 */

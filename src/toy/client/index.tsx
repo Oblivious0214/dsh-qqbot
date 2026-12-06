@@ -24,6 +24,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import { installToySidebar, SIDEBAR_CSS } from './sidebar.tsx'
 import { PRESET_LIBRARY_CSS } from './preset-library.tsx'
 import { WorkerClock } from './worker-clock.ts'
+import { DeviceExtensionService } from './extension.ts'
 import { PacingSettings } from './pacing-settings.tsx'
 
 export const inject = ['slots', 'uiSession', 'sessions']
@@ -70,6 +71,7 @@ export function apply(ctx: Context, options: { openSettings: () => void; openRol
     clock.dispose()
   }, 'toy-buttplug: controller')
   ctx.effect(() => options.maintenance?.register(all => { if (all) controller.resetForCleanup(); else controller.clearCache() }) ?? (() => {}), 'qqbot: reset toy client')
+  ctx.plugin(DeviceExtensionService, controller)
   void controller.load()
   void controller.watch()
 

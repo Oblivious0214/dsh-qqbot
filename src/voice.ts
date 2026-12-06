@@ -10,9 +10,9 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import type {} from './index.ts'
-import { isRecord, readJson, writeJson, type Warn } from './storage.ts'
+import { isRecord, readGeneration, readJson, writeJson, type Warn } from './storage.ts'
 import { BadRequest } from './ui.ts'
-import { toneOf } from './vendor/dialogue-timing/protocol.js'
+import { hasTimedBlock, parseFinishedReply, stripTimedReply, toneOf } from './vendor/dialogue-timing/protocol.js'
 import { AUDIO_CONTENT_TYPES, effectiveTone, normalizeBaseUrl, normalizeProxyUrl, synthesize, SynthError, type Audio, type Fetch } from './voice-engines.ts'
 import {
   DEFAULT_PROXY_URL, DEFAULT_VOICE_SETTINGS, ENGINE_DEFAULTS, FISH_SOUND_TAGS, FISH_TONE_TAGS, toneStyle, ENGINE_KEY, ENGINE_KINDS, SOVITS_LANGS, ENGINE_ID_PATTERN, SPEAK_PATH, SPEAK_TEXT_LIMIT, VOICE_DISPLAYS, VOICE_MODES, VOICE_ID_PATTERN, VOICE_PATH,
@@ -54,7 +54,7 @@ interface CredentialRecords {
 
 /** 记录键 `<scope>/<id>`，两段都要匹配 `^[a-z][a-z0-9-]*$`。 */
 function recordKey(engine: string): never {
-  if (!ENGINE_ID_PATTERN.test(engine)) throw new BadRequest('引擎 id 无效')
+  if (!ENGINE_ID_PATTERN.test(engine) && engine !== 'image-generation' && engine !== 'image-novelai' && engine !== 'image-openai-images') throw new BadRequest('引擎 id 无效')
   return `dsh-qqbot/tts-${engine}` as never
 }
 
@@ -200,10 +200,16 @@ export class VoiceStore {
 
   clearCache(): void { this.cache = undefined }
 
+  private generation = -1
   private get file(): string { return join(this.dir, 'voice.json') }
 
   private get data(): VoiceFile {
-    this.cache ??= looseFile(readJson(this.file, this.warn), this.warn)
+    if (this.generation !== readGeneration(this.file)) this.cache = undefined
+    this.cache ??= looseFile(readJson(this.file, this.warn, {
+      valid: isRecord,
+      replacement: () => ({ settings: { ...DEFAULT_VOICE_SETTINGS, enabled: false, pregenerate: false }, engines: [], voices: [] }),
+    }), this.warn)
+    this.generation = readGeneration(this.file)
     return this.cache
   }
 
@@ -270,10 +276,16 @@ export class VoiceStore {
   }
 
   /** 还有音色用它时不能删，免得角色的音色悄悄失效。 */
-  removeEngine(id: string): void {
-    if (this.engine(id) === undefined) throw new Error('这个连接已经不在了')
+  removableEngine(id: string): VoiceEngine {
+    const engine = this.engine(id)
+    if (engine === undefined) throw new Error('这个连接已经不在了')
     const users = this.data.voices.filter(item => item.engine === id)
     if (users.length > 0) throw new Error(`还有音色在用这个连接：${users.map(item => item.name).join('、')}，先删掉或改用别的连接`)
+    return engine
+  }
+
+  removeEngine(id: string): void {
+    this.removableEngine(id)
     this.write({ ...this.data, engines: this.data.engines.filter(item => item.id !== id) })
   }
 
@@ -367,10 +379,22 @@ async function performVoiceAction(store: VoiceStore, keys: KeyStore | undefined,
       return engine.id
     }
     case 'engine.remove': {
-      const engine = id()
-      store.removeEngine(engine)
-      // 连接已删，凭据库里的旧 key 删不掉也不影响使用。
-      try { await keys?.write(engine, null) } catch { /* 同上 */ }
+      const engine = store.removableEngine(id())
+      let previous: string | undefined
+      if (ENGINE_KEY[engine.kind] !== 'none') {
+        if (!keys) throw new Error('没能删除这个语音连接：保存的密钥暂时读不到或删不掉。连接还在，请稍后再试。')
+        try {
+          previous = await keys.read(engine.id)
+          if (previous !== undefined) await keys.write(engine.id, null)
+        } catch { throw new Error('没能删除这个语音连接：保存的密钥暂时读不到或删不掉。连接还在，请稍后再试。') }
+      }
+      try { store.removeEngine(engine.id) } catch (error) {
+        if (previous !== undefined) {
+          try { await keys!.write(engine.id, previous) }
+          catch { throw new Error('没能删除这个语音连接，而且它的密钥已被清除、未能恢复。连接还在，请重新填写密钥或再试一次删除。') }
+        }
+        throw error
+      }
       return
     }
     case 'voice.save':
@@ -432,6 +456,21 @@ export class Speaker {
     private readonly cache = new AudioCache(),
     private readonly fetchImpl?: Fetch,
   ) {}
+
+  async previewRole(voice: string | undefined, text: string, signal?: AbortSignal) {
+    if (!this.store.settings.enabled) throw new SynthError('QQ Bot 语音已关闭')
+    if (!voice) throw new SynthError('请先在 QQ Bot 为当前角色选择音色')
+    signal?.throwIfAborted()
+    if (typeof text !== 'string') throw new BadRequest('没有要朗读的文字')
+    if (hasTimedBlock(text)) {
+      const reply = parseFinishedReply(text)
+      const stages = reply?.stages.map(stage => stage.text) ?? []
+      text = [stripTimedReply(text), ...stages].filter(Boolean).join('\n')
+    }
+    const audio = await this.speak({ voice, text: text.slice(0, SPEAK_TEXT_LIMIT) }, signal)
+    signal?.throwIfAborted()
+    return { bytes: Uint8Array.from(audio.bytes), mime: AUDIO_CONTENT_TYPES[audio.type], volume: this.store.settings.volume }
+  }
 
   /**
    * body：`{ voice: <id>, text, tone? }` 读已保存的音色；`{ draft: <音色草稿>, text }` 试听还没保存的音色。
@@ -506,16 +545,18 @@ export function audioResponse(audio: Audio): Response {
   })
 }
 
+export function keysForContext(ctx: Context): KeyStore | undefined {
+  const credentials = ctx.get('credentials' as never) as CredentialRecords | undefined
+  return credentials === undefined ? undefined : credentialKeyStore(credentials)
+}
+
 export const inject = ['qqbot', 'connection']
 
 export function apply(ctx: Context): void {
   const store = ctx.qqbot.voice
   // 凭据库不注入、每次现取（和 DSH 的 session-controller 一样）：没有时照常能用不要 key 的本地服务。
-  const keys = (): KeyStore | undefined => {
-    const credentials = ctx.get('credentials' as never) as CredentialRecords | undefined
-    return credentials === undefined ? undefined : credentialKeyStore(credentials)
-  }
-  const speaker = new Speaker(store, keys)
+  const keys = () => keysForContext(ctx)
+  const speaker = ctx.qqbot.speaker
   ctx.effect(() => ctx.qqbot.maintenance.register({
     cache: () => speaker.clearCache(),
     prepare: () => speaker.clearCache(),

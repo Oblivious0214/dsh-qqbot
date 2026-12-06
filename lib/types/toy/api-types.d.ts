@@ -30,13 +30,13 @@ export declare const BURST_SECONDS: {
 };
 /** 持久化的设置，存在 `<DSH_HOME>/toy-buttplug/settings.json`。 */
 export interface ToySettings {
-    /** 功能总开关。新设置默认关闭，旧设置缺省为开启；不代表授权、连接或接入。 */
+    /** 功能总开关，缺省为开启；不代表授权、连接或接入。 */
     readonly enabled?: boolean;
     /** 首次进入 QQ Bot 设置时的图文弹窗已展示，跨页面和重启保留。 */
     readonly deviceIntroSeen?: boolean;
     /** 曾有设备连接就绪；之后永久隐藏设置内的推广。 */
     readonly deviceConnected?: boolean;
-    /** 只读气泡旁显示。默认隐藏两项，从关闭切到开启联动时显示两项一次。 */
+    /** 只读气泡旁显示。新设置默认显示动作、隐藏倒计时。 */
     readonly display?: {
         readonly actions: boolean;
         readonly countdown: boolean;
@@ -70,6 +70,7 @@ export interface SessionRole {
     readonly ranges?: readonly RangeName[];
 }
 export interface ToySessionView {
+    readonly ownerId?: string;
     readonly attached: boolean;
     readonly status?: DeviceStatus;
     /** 角色卡的自主性档位；没有设置时为低自主性。 */
@@ -80,11 +81,13 @@ export interface ToySessionView {
     readonly rules: string;
 }
 export interface ToyView {
+    readonly claimProtocol?: 1;
     /** 仅首次设置入口请求返回本次是否展示介绍，不属于持久化状态。 */
     readonly showDeviceIntro?: boolean;
     readonly actionLibrary?: ActionLibrary;
     readonly revision?: number;
     /** 服务重启或联动关闭后改变，防止其他页面错过快速关开仍继续运动。 */
+    readonly settingsRevision?: number;
     readonly controlEpoch?: string;
     readonly conflict?: string;
     readonly settings: ToySettings;
@@ -105,33 +108,47 @@ export type ToyAction = {
     readonly action: 'module.enable';
     readonly enabled: boolean;
 } | {
-    readonly action: 'settings.save';
+    readonly action: 'settings.save' | 'authorization.grant';
     readonly settings: unknown;
+    readonly expectedControlEpoch: string;
+    readonly expectedSettingsRevision: number;
+} | {
+    readonly action: 'authorization.revoke';
 } | {
     readonly action: 'session.attach';
+    readonly expectedRevision?: number | undefined;
+    readonly replace?: string | undefined;
+    readonly expectedControlEpoch?: string;
+    readonly claim?: string | undefined;
     readonly session: string;
     readonly status: DeviceStatus;
 } | {
     readonly action: 'session.status';
+    readonly claim?: string | undefined;
     readonly session: string;
     readonly status: DeviceStatus;
 } | {
     readonly action: 'session.detach';
+    readonly cancelPending?: boolean;
+    readonly claim?: string | undefined;
     readonly session: string;
 }
 /** 高潮按钮：向已接入的 qqbot 会话投一条带来源标记的消息，正文按当前高潮设置生成。 */
  | {
     readonly action: 'session.climax';
+    readonly claim?: string | undefined;
     readonly session: string;
 }
 /** 刺激结束转入温存：再投一条温存消息。 */
  | {
     readonly action: 'session.aftercare';
+    readonly claim?: string | undefined;
     readonly session: string;
 }
 /** 取消高潮／结束温存：撤回还没开始处理的消息。 */
  | {
     readonly action: 'session.climax.cancel';
+    readonly claim?: string | undefined;
     readonly session: string;
 };
 export interface ToyError {

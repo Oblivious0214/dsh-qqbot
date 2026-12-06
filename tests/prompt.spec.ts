@@ -1,5 +1,5 @@
 import { Context, Service } from '@deepseek-ai/cordis'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, onTestFinished } from 'vitest'
 import { NO_ROLE } from '../src/bindings.ts'
 import * as host from '../src/index.ts'
 import * as prompt from '../src/prompt.ts'
@@ -41,6 +41,7 @@ function render(map: Map<string, Entry>, input: AssembleInput = {}) {
 /** host 层 qqbot + 预设内提示词插件；viewer 依赖的服务不提供，它不会加载。 */
 async function setup() {
   const root = new Context()
+  onTestFinished(() => root.fiber.dispose())
   await root.plugin(FakeSystemPrompt)
   await root.plugin(host)
   const promptFiber = await root.plugin(prompt)

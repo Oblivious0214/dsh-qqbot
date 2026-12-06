@@ -23,7 +23,7 @@ export declare class MemoryStore {
     text(roleId: string): string;
     revision(roleId: string): number;
     /** 会话已整理到第几轮；没整理过时为 undefined。 */
-    consolidatedTurn(roleId: string, sessionId: string): number | undefined;
+    consolidatedTurn(roleId: string, sessionId: string, includeAttempts?: boolean): number | undefined;
     /** 用户手动修改。格式不对抛 MemoryFormatError；内容没变时不写盘。返回规范化后的文本。 */
     save(roleId: string, text: string): string;
     /**

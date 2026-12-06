@@ -1,6 +1,6 @@
 /** 语音页独立样式，不改变角色、预设或宿主设置的布局。 */
 export const VOICE_EDITOR_CSS = `
-.dsh-qqbot-library .qv-page { height: 64vh; min-height: 320px; overflow: auto; padding: 2px 8px 8px 0; display: flex; flex-direction: column; gap: 20px; }
+.dsh-qqbot-library .qv-page { display: flex; flex-direction: column; gap: var(--qq-settings-page-gap); }
 .dsh-qqbot-library .qv-page h3 { margin: 0; font-size: 16px; line-height: 24px; font-weight: 600; }
 .dsh-qqbot-library .qv-heading, .dsh-qqbot-library .qv-row { display: flex; align-items: center; gap: 12px; }
 .dsh-qqbot-library .qv-heading { flex-wrap: wrap; }
@@ -36,6 +36,5 @@ export const VOICE_EDITOR_CSS = `
   .dsh-qqbot-library .qv-row { flex-wrap: wrap; }
   .dsh-qqbot-library .qv-info { flex-basis: 100%; }
   .dsh-qqbot-library .qv-row > .ql-actions { margin-left: auto; }
-  .dsh-qqbot-library .qv-page { padding-right: 2px; }
 }
 `

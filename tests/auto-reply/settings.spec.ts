@@ -1,10 +1,36 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AutoReplyPromptSettings } from '../../src/auto-reply/prompt-settings.ts'
 import { AUTO_REPLY_TEXT } from '../../src/auto-reply/types.ts'
 import { AutoReplySessions } from '../../src/client/auto-reply/sessions.ts'
+
+import { QuickReplySettings } from '../../src/auto-reply/quick-settings.ts'
+
+it('recovers quick reply preferences conservatively across restarts', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'qqbot-quick-')); dirs.push(dir)
+  const warn = vi.fn()
+  const open = () => new QuickReplySettings(dir, warn)
+  expect(open().get('s')).toBe(true)
+  const file = join(dir, 'quick-replies.json')
+  writeFileSync(file, '{broken')
+  const recovered = open()
+  expect(recovered.clickMode('s')).toBe('draft')
+  expect(readFileSync(file + '.corrupt', 'utf8')).toBe('{broken')
+  expect(warn).toHaveBeenCalledWith(expect.stringContaining('.corrupt 已恢复为保守默认'))
+  expect(recovered.get('s')).toBe(false)
+  recovered.set('off', false)
+  recovered.setPrompt('off', '保留提示')
+  recovered.setClickMode('off', 'send')
+  expect(open().clickMode('other')).toBe('draft')
+  recovered.set('one', true)
+  expect(JSON.parse(readFileSync(file, 'utf8'))).not.toHaveProperty('conservative')
+  expect(open().get('off')).toBe(false)
+  expect(open().get('one')).toBe(true)
+  expect(open().get('s')).toBe(true)
+  expect(open().clickMode('other')).toBe('send')
+})
 
 const dirs: string[] = []
 afterEach(() => { vi.useRealTimers(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })

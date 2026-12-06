@@ -15,9 +15,9 @@
 import { burstTier, tierBudget, type MotionConfig, type Tier } from '../core/config.ts'
 import type { BurstSpeed } from '../api-types.ts'
 import { AUTO_ACTION, type Intent } from '../core/intent.ts'
-import { gentleSpeed, liveMotion, manualPackets, NO_ADJUST, type LiveAdjust, type Packet } from '../core/motion.ts'
+import { adjustBounds, gentleSpeed, liveMotion, manualPackets, NO_ADJUST, type LiveAdjust, type Packet } from '../core/motion.ts'
 import { LAST_STAGE_STOP_MS, STAGE_GRACE_MS } from '../core/safety.ts'
-import type { Transport, TransportState } from './transport.ts'
+import { StopTimeout, type Transport, type TransportState } from './transport.ts'
 import { PresetPlayback } from '../motion-library/playback.ts'
 import { selectAction } from '../motion-library/catalog.ts'
 import type { ActionLibrary } from '../motion-library/config.ts'
@@ -26,7 +26,7 @@ import type { MotionClip } from '../motion-library/library.ts'
 export type StopCause = 'user' | 'model' | 'timeout' | 'disconnected' | 'error' | 'stop-error' | 'complete' | 'burst-end' | 'aftercare-end'
 
 /** 用户在右栏发起、由程序直接驱动的动作；AI 的段落不能改写它。 */
-export type ProgramKind = 'manual' | 'burst' | 'aftercare' | 'standby'
+export type ProgramKind = 'manual' | 'burst' | 'aftercare' | 'standby' | 'extension'
 type Source = { readonly generator?: Generator<Packet, unknown, undefined>; readonly preset?: PresetPlayback }
 interface Program {
   readonly kind: ProgramKind
@@ -51,7 +51,13 @@ export const realClock: Clock = {
   clear: (handle) => { clearTimeout(handle as ReturnType<typeof setTimeout>) },
 }
 
-export interface PlayerEvents {
+export type StopEvidence = 'local' | 'pending' | 'accepted' | 'failed' | 'timeout' | 'lost'
+
+interface PlayerEvents {
+  replayEnded?: () => void
+  stopObserver?: () => (state: StopEvidence, detail?: string) => void
+  mayMove?: () => boolean
+  motionSent?: () => void
   /** 播放已停止或发生停止请求错误；error / stop-error 携带具体错误。 */
   readonly onStop?: (cause: StopCause, error?: Error) => void
   /** 在发送停止前取得失败回调，便于调用方绑定当时的会话，避免迟到错误归到新会话。 */
@@ -73,6 +79,13 @@ export class MotionPlayer {
   private remapPending = false
   private replacement: { clip: MotionClip } | undefined
   get completed(): boolean { return this.completedIntent !== undefined }
+  get selectedName(): string | undefined { return this.replacement?.clip.name ?? this.selectedClip?.name }
+  private replayLoop = false
+  replay(intent: Intent, recordedName?: string): void {
+    this.stop('user')
+    this.replayLoop = true
+    this.reveal(intent, undefined, recordedName)
+  }
   get sourceCursor() { return this.preset?.cursor() }
   private sameSelection(intent: Intent): boolean {
     const normalize = (s: string) => s.normalize('NFKC').trim().toLowerCase()
@@ -96,6 +109,7 @@ export class MotionPlayer {
       : mode === 'manual' ? gentleSpeed(config)
       : mode === 'aftercare' ? this.programSpeed ?? gentleSpeed(config)
       : mode === 'burst' ? this.adjust.speed ?? this.programSpeed ?? config.maxSpeed
+      : mode === 'extension' ? this.lastSpeed ?? gentleSpeed(config)
       : liveMotion(this.intent, config, this.adjust).speed
     return Math.min(config.maxSpeed, speed, this.speedLimit ?? Infinity)
   }
@@ -130,6 +144,8 @@ export class MotionPlayer {
   /** pump 正在等上一次停止完成。 */
   private waiting = false
   /** 上一次停止的 Promise；新的发包要等它完成。 */
+  private stopBlocked = false
+  get motionBlocked(): boolean { return this.stopBlocked }
   private barrier: Promise<void> | undefined
   private watchdog: unknown
   private deadline: number | undefined
@@ -143,9 +159,14 @@ export class MotionPlayer {
     private readonly events: PlayerEvents = {},
     private readonly clock: Clock = realClock,
   ) {
+    let generation = transport.state.targetGeneration
     let first = true
     this.unsubscribe = transport.subscribe((state: TransportState) => {
       if (first) { first = false; return }
+      const changed = generation !== state.targetGeneration
+      generation = state.targetGeneration
+      if (changed) this.stopBlocked = false
+      if (changed && (this.intent !== null || this.paused || this.completed)) { this.stop('disconnected', undefined, false); return }
       if (state.phase !== 'ready' && (this.intent !== null || this.generator !== undefined || this.completed)) this.stop('disconnected')
     })
   }
@@ -178,7 +199,7 @@ export class MotionPlayer {
     const clip = this.selectedClip ?? selectAction(this.library.library, this.library.pools[intent.tier], seed, intent.action === AUTO_ACTION ? undefined : intent.action)
     this.selectedClip = structuredClone(clip)
     const preset = new PresetPlayback(intent, this.config!, clip, this.transport.profile, adjust)
-    if (clip.legacyAiRepeat === true) preset.repeat()
+    if (this.replayLoop || clip.legacyAiRepeat === true) preset.repeat()
     return { name: clip.name, preset }
   }
 
@@ -199,7 +220,7 @@ export class MotionPlayer {
     } else if (this.remapPending && this.intent !== null && this.selectedClip !== undefined && this.config !== undefined) {
       const cursor = this.preset?.cursor()
       this.preset = new PresetPlayback(this.intent, this.config, this.selectedClip, this.transport.profile, this.adjust, cursor)
-      if (this.selectedClip.legacyAiRepeat === true) this.preset.repeat()
+      if (this.replayLoop || this.selectedClip.legacyAiRepeat === true) this.preset.repeat()
       this.remapPending = false
     }
   }
@@ -209,11 +230,11 @@ export class MotionPlayer {
    * @param intent 这一段的动作：选择、null（停止）或 undefined（不变），见 resolveStageIntents。
    * @param holdMs 到下一段预计还要多久；最后一段传 undefined，按自动停止设置计时。
    */
-  reveal(intent: Intent | null | undefined, holdMs: number | undefined): void {
+  reveal(intent: Intent | null | undefined, holdMs: number | undefined, recordedName?: string): void {
     if (this.program?.kind === 'standby' && intent !== undefined) this.stop('user')
     this.tail = holdMs === undefined
     if (intent === undefined && this.program !== undefined) return
-    if (intent !== undefined) this.setIntent(intent)
+    if (intent !== undefined) this.setIntent(intent, recordedName)
     if (this.intent === null) {
       this.clearWatchdog()
       return
@@ -249,18 +270,19 @@ export class MotionPlayer {
   }
 
   /** 立即停止并清掉选择；模型停止保留用户暂停，后续选择等显式继续。 */
-  stop(cause: StopCause, error?: Error): void {
+  stop(cause: StopCause, error?: Error, sendStop = true): void {
     const wasActive = this.intent !== null || this.generator !== undefined || this.paused || this.completed
     this.endedMode = this.mode
     this.intent = null
     if (cause !== 'model') this.paused = false
     this.remaining = undefined
     this.clearWatchdog()
-    this.halt()
+    this.halt(sendStop)
     this.preset = undefined
     this.chosenName = undefined
     this.requestedAction = undefined
     this.selectedClip = undefined
+    this.replayLoop = false
     this.completedIntent = undefined
     this.remapPending = false
     this.replacement = undefined
@@ -273,7 +295,7 @@ export class MotionPlayer {
     this.unsubscribe()
   }
 
-  private setIntent(intent: Intent | null): void {
+  private setIntent(intent: Intent | null, recordedName?: string): void {
     if (intent === null) { this.stop('model'); return }
     if (this.program === undefined && this.sameSelection(intent)) {
       if (this.completed) return
@@ -281,7 +303,8 @@ export class MotionPlayer {
     } else {
       if (this.library === undefined) { this.stop('error', new Error('动作库尚未就绪')); return }
       const seed = randomSeed()
-      const clip = selectAction(this.library.library, this.library.pools[intent.tier], seed, intent.action === AUTO_ACTION ? undefined : intent.action)
+      const recorded = recordedName && this.library.library.clips.find(clip => clip.name === recordedName)
+      const clip = recorded || selectAction(this.library.library, this.library.pools[intent.tier], seed, intent.action === AUTO_ACTION ? undefined : intent.action)
       if (this.program === undefined && clip.id === this.selectedClip?.id) {
         if (this.completed) return
         this.intent = intent
@@ -366,6 +389,24 @@ export class MotionPlayer {
     }
   }
 
+  /** 扩展轨迹沿用进入限速、升速和自动停止。外部坐标按当前行程截断。 */
+  playExtension(points: MotionClip['points'], loop: boolean): void {
+    if (this.config === undefined || this.paused) return
+    const clip: MotionClip = { id: 'extension', name: '扩展动作', description: '', source: 'custom', kind: loop ? 'loop' : 'segment',
+      playback: loop ? 'loop' : 'once', points }
+    const make = (): Source => {
+      const config = this.config!
+      const tier = burstTier(config, 'high')
+      if (tier === undefined) throw new Error('没有可用的设备速度档')
+      const bounds = adjustBounds([config.minPosition, config.maxPosition], config, this.adjust)
+      const [low, high] = bounds
+      const bounded = { ...clip, points: points.map(p => ({ at: p.at, pos: 100 * (Math.max(low, Math.min(high, p.pos)) - low) / (high - low) })) }
+      return { preset: new PresetPlayback({ range: 'full', tier, action: clip.name }, config, bounded,
+        this.transport.profile, { ...this.adjust, bounds }, undefined, true) }
+    }
+    this.startProgram({ kind: 'extension', source: make }, Math.min(this.autoStopMs(), LAST_STAGE_STOP_MS))
+  }
+
   /** 手动定位：打断当前动作，慢速移到 position（已在总设置行程内）后停住。暂停中不执行。 */
   moveTo(position: number): void {
     if (this.config === undefined || this.paused) return
@@ -417,6 +458,8 @@ export class MotionPlayer {
   }
 
   private startProgram(program: Program, budgetMs: number): void {
+    const endedReplay = this.replayLoop
+    this.replayLoop = false
     // 连续拖动手动定位时接在当前一包之后，其余情况立即打断当前动作。
     if (!(program.kind === 'manual' && this.program?.kind === 'manual')) this.halt()
     this.completedIntent = undefined
@@ -424,6 +467,7 @@ export class MotionPlayer {
     this.replacement = undefined
     this.remapPending = false
     this.program = program
+    if (endedReplay) this.events.replayEnded?.()
     this.intent = PROGRAM_INTENT
     if (!this.useSource(() => program.source(true))) return
     if (this.idle()) void this.pump()
@@ -431,7 +475,7 @@ export class MotionPlayer {
   }
 
   /** 停下设备、作废所有在路上的发包；不改 intent。 */
-  private halt(): void {
+  private halt(sendStop = true): void {
     if (this.scriptTick !== undefined) {
       const tick = this.scriptTick
       tick.source.consume(tick.packet, Math.max(0, this.clock.now() - tick.at))
@@ -448,13 +492,25 @@ export class MotionPlayer {
     this.lastPosition = undefined
     this.displayMove = undefined
     this.lastDuration = 0
-    if (this.transport.state.phase !== 'ready') return
+    if (!sendStop || this.transport.state.phase !== 'ready') return
+    if (this.stopBlocked) return
+    const generation = this.transport.state.targetGeneration
     const stopFailed = this.events.stopFailureHandler?.()
-    // 停止失败只报告，不再递归停止；barrier 本身不会 reject。
-    this.barrier = this.transport.stop().catch((error: unknown) => {
-      const reason = error instanceof Error ? error : new Error(String(error))
-      if (stopFailed !== undefined) stopFailed(reason)
-      else this.events.onStop?.('stop-error', reason)
+    const observe = this.events.stopObserver?.()
+    const bluetooth = this.transport.kind === 'bluetooth'
+    const stopped = this.transport.stop()
+    observe?.(bluetooth ? 'local' : 'pending')
+    this.barrier = stopped.then(() => {
+      if (!bluetooth) observe?.(this.transport.state.targetGeneration === generation ? 'accepted' : 'lost')
+    }, (error: unknown) => {
+      const same = this.transport.state.targetGeneration === generation && this.transport.state.phase === 'ready'
+      if (error instanceof StopTimeout) observe?.('timeout', String(error.timeoutMs / 1000))
+      else observe?.(same || this.transport.state.error.includes('停止指令') ? 'failed' : 'lost', error instanceof Error ? error.message : String(error))
+      if (same) {
+        this.stopBlocked = true
+        this.stop('stop-error', error instanceof Error ? error : new Error(String(error)), false)
+      }
+      if (stopFailed) stopFailed(error instanceof Error ? error : new Error(String(error)))
     })
   }
 
@@ -484,6 +540,7 @@ export class MotionPlayer {
     const library = this.library
     if (settings === undefined || library === undefined || this.config === undefined) { this.stop('error', new Error('待机动作库尚未就绪')); return }
     const { preset: name, ...limits } = settings
+    if (limits.minPosition >= limits.maxPosition) { this.stop('error', new Error('待机的行程不在可用范围内，这个动作没有执行。请调整待机设置。')); return }
     const config: MotionConfig = { ...this.config, ...limits }
     const intent: Intent = { range: 'full', tier: 'high', action: name }
     const profile = this.transport.profile
@@ -510,6 +567,7 @@ export class MotionPlayer {
         if (token !== this.epoch) return
         this.barrier = undefined
       }
+      if (this.stopBlocked) { this.stop('stop-error', undefined, false); return }
       // 页面曾被冻结时，运动唤醒可能先于看门狗消息到达；过期后不再补发旧动作。
       if (this.deadline !== undefined && this.clock.now() >= this.deadline) { this.expire(); return }
       this.applyPending()
@@ -551,9 +609,12 @@ export class MotionPlayer {
         this.displayMove = { from: this.lastPosition ?? packet.position, to: packet.position, at: this.clock.now(), duration: packet.durationMs }
         this.lastTarget = packet.position
         this.lastSpeed = packet.speed
+        const permitted = () => token === this.epoch && (this.events.mayMove?.() ?? true)
+        if (!permitted()) { this.stop('disconnected'); return }
+        this.events.motionSent?.()
         const result = await this.transport.move(packet.position, packet.durationMs, {
           minPosition: config.minPosition, maxPosition: config.maxPosition, maxSpeed: Math.min(config.maxSpeed, packet.speed),
-        })
+        }, permitted)
         if (token !== this.epoch) return
         this.displayMove.duration = Math.max(1, this.clock.now() - this.displayMove.at + result.remainingMs)
         this.pending = false

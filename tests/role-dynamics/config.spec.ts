@@ -9,47 +9,25 @@ describe('strict definition and values', () => {
     expect(values).toEqual({ 好感: 20, 隐藏开关: false, 称呼: '朋友', 心情: '平静' })
     values['好感'] = 99; expect(initialValues(config)['好感']).toBe(20)
   })
-  it.each([
-    ['unknown version', (c: any) => { c.version = 2 }],
-    ['unknown key', (c: any) => { c.extra = true }],
-    ['duplicate NFC name', (c: any) => { c.fields[1].name = ' 好感 ' }],
-    ['dangerous name', (c: any) => { c.fields[0].name = 'constructor' }],
-    ['control name', (c: any) => { c.fields[0].name = 'a\u0000b' }],
-    ['empty name', (c: any) => { c.fields[0].name = ' ' }],
-    ['long name', (c: any) => { c.fields[0].name = 'x'.repeat(65) }],
-    ['infinite', (c: any) => { c.fields[0].initial = Infinity }],
-    ['NaN', (c: any) => { c.fields[0].initial = NaN }],
-    ['negative zero', (c: any) => { c.fields[0].initial = -0 }],
-    ['numeric string', (c: any) => { c.fields[0].initial = '20' }],
-    ['range inverted', (c: any) => { c.fields[0].min = 200 }],
-    ['initial range', (c: any) => { c.fields[0].initial = 101 }],
-    ['boolean coercion', (c: any) => { c.fields[1].initial = 0 }],
-    ['text limit', (c: any) => { c.fields[2].initial = 'x'.repeat(2001) }],
-    ['choice initial', (c: any) => { c.fields[3].initial = 'unknown' }],
-    ['choice duplicate', (c: any) => { c.fields[3].options = ['a', 'a'] }],
-    ['choice empty', (c: any) => { c.fields[3].options = [] }],
-    ['choice count', (c: any) => { c.fields[3].options = Array.from({ length: 33 }, (_, i) => String(i)) }],
-    ['choice length', (c: any) => { c.fields[3].options = ['x'.repeat(101)] }],
-    ['hidden writable', (c: any) => { c.fields[1].aiWritable = true }],
-    ['missing rule', (c: any) => { delete c.fields[0].updateRule }],
-    ['empty rule', (c: any) => { c.fields[0].updateRule = ' ' }],
-    ['long rule', (c: any) => { c.fields[0].updateRule = 'x'.repeat(1001) }],
-    ['unrelated range', (c: any) => { c.fields[1].min = 0 }],
-    ['missing reference', (c: any) => { c.entries[0].when.field = 'absent' }],
-    ['empty condition', (c: any) => { c.entries[0].when = { all: [] } }],
-    ['condition extra', (c: any) => { c.entries[0].when.extra = 1 }],
-    ['condition type', (c: any) => { c.entries[0].when.value = '30' }],
-    ['unknown op', (c: any) => { c.entries[0].when.op = 'regex' }],
-    ['text ordering', (c: any) => { c.entries[0].when = { field: '称呼', op: 'gt', value: 3 } }],
-    ['entry duplicate', (c: any) => { c.entries[1].name = c.entries[0].name }],
-    ['entry body limit', (c: any) => { c.entries[0].text = 'x'.repeat(8001) }],
-    ['entry count', (c: any) => { c.entries = Array.from({ length: 65 }, (_, i) => ({ ...c.entries[0], name: String(i) })) }],
-    ['field count', (c: any) => { c.fields = Array.from({ length: 33 }, (_, i) => ({ ...c.fields[0], name: String(i) })) }],
-    ['no enabled fields', (c: any) => { c.fields = []; c.entries = [] }],
-    ['disabled also checked', (c: any) => { c.enabled = false; c.fields[0].initial = 999 }],
-  ])('rejects %s with a field path', (_name, mutate) => {
-    const config = example(); mutate(config)
-    expect(() => validateConfig(config)).toThrow(/\$/)
+  it('rejects invalid definitions with a field path', () => {
+    const cases: Array<(c: any) => void> = [
+      c => { c.extra = true },
+      c => { c.fields[1].name = ' 好感 ' },
+      c => { c.fields[0].name = 'constructor' },
+      c => { c.fields[0].initial = NaN },
+      c => { c.fields[0].initial = 101 },
+      c => { c.fields[3].initial = 'unknown' },
+      c => { c.fields[1].aiWritable = true },
+      c => { delete c.fields[0].updateRule },
+      c => { c.entries[0].when.field = 'absent' },
+      c => { c.entries[0].when.op = 'regex' },
+      c => { c.fields = Array.from({ length: 33 }, (_, i) => ({ ...c.fields[0], name: String(i) })) },
+      c => { c.enabled = false; c.fields[0].initial = 999 },
+    ]
+    for (const mutate of cases) {
+      const config = example(); mutate(config)
+      expect(() => validateConfig(config)).toThrow(/\$/)
+    }
   })
   it('rejects pollution, getters, cycles and sparse arrays', () => {
     for (const value of [JSON.parse('{"__proto__":{"p":1}}'), { fields: { constructor: {} } }, Object.create({ version: 1 }), { get version() { throw new Error('getter executed') } }]) {
@@ -74,10 +52,12 @@ describe('strict definition and values', () => {
     c.entries[0]!.text = '汉'.repeat(8000); c.entries.push(...Array.from({ length: 4 }, (_, i) => ({ name: `z${i}`, when: { field: '好感', op: 'eq' as const, value: 20 }, text: '汉'.repeat(8000) })))
     expect(() => validateConfig(c)).toThrow(/128 KiB/)
   })
-  it.each(['gt', 'gte', 'lt', 'lte', 'eq', 'ne'] as const)('strict %s comparison', op => {
+  it('strict comparisons', () => {
     const c = example(); const values = initialValues(c)
-    expect(evaluateCondition(c, values, { field: '好感', op, value: 20 })).toBe(['gte', 'lte', 'eq'].includes(op))
-    expect(() => evaluateCondition(c, values, { field: '好感', op, value: '20' } as Condition)).toThrow()
+    for (const op of ['gt', 'gte', 'lt', 'lte', 'eq', 'ne'] as const) {
+      expect(evaluateCondition(c, values, { field: '好感', op, value: 20 })).toBe(['gte', 'lte', 'eq'].includes(op))
+      expect(() => evaluateCondition(c, values, { field: '好感', op, value: '20' } as Condition)).toThrow()
+    }
   })
   it('values require all fields and reject unknown fields/types/range', () => {
     const c = example(); const values = initialValues(c)

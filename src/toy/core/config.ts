@@ -150,7 +150,7 @@ export function tierBudget(config: MotionConfig, tier: Tier): TierBudget {
     high: [Math.max(1, bands.high), bands.cap],
   }
   const [min, max] = intervals[tier]
-  if (min > max) throw new Error('当前速度上限下该速度档不可用')
+  if (min > max) throw new Error('当前速度上限下该速度档不可用，这个动作没有执行。')
   return { min, max, nominal: (min + max) / 2 }
 }
 
@@ -181,4 +181,18 @@ export interface HardwareLimits {
   readonly minPosition: number
   readonly maxPosition: number
   readonly maxSpeed: number
+}
+
+/** Preserve user settings on disk. The current D0 report applies to this connection only. */
+export function effectiveMotion(config: MotionConfig, hardware?: HardwareLimits): MotionConfig | undefined {
+  if (!hardware) return config
+  const minPosition = Math.ceil(Math.max(config.minPosition, hardware.minPosition))
+  const maxPosition = Math.floor(Math.min(config.maxPosition, hardware.maxPosition))
+  const maxSpeed = Math.floor(Math.min(config.maxSpeed, hardware.maxSpeed))
+  if (![minPosition, maxPosition, maxSpeed].every(Number.isFinite) || minPosition >= maxPosition || maxSpeed < HARD_LIMITS.minSpeed) return undefined
+  const standby = config.standby
+  return { ...config, minPosition, maxPosition, maxSpeed, ...standby && { standby: {
+    preset: standby.preset, minPosition: Math.max(minPosition, standby.minPosition),
+    maxPosition: Math.min(maxPosition, standby.maxPosition), maxSpeed: Math.min(maxSpeed, standby.maxSpeed),
+  } } }
 }

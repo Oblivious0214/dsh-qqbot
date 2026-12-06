@@ -2,23 +2,27 @@ import type { Context } from '@deepseek-ai/cordis';
 import { type CleanupKind, type MaintenanceView } from './maintenance-types.ts';
 interface CleanupHooks {
     cache?(): void;
+    aborted?(): void;
     prepare?(): void;
     credentials?(): Promise<void>;
     reload?(): void;
 }
 export declare class Maintenance {
     private readonly home;
+    private readonly warn;
     private readonly hooks;
     private busy;
     private disposed;
     private writes;
     private cacheEpoch;
-    private dataEpoch;
     private readonly marker;
     constructor(home: string, warn: (message: string) => void);
+    private get dataEpoch();
     register(hooks: CleanupHooks): () => void;
     get active(): boolean;
-    dispose(): void;
+    private drained;
+    private checkDrain;
+    dispose(): void | Promise<void>;
     assertAvailable(): void;
     /** 数据服务与后台结算也使用同一写入门禁；清理不能穿过 await。 */
     write<T>(body: (guard: () => void) => T | Promise<T>): Promise<T>;

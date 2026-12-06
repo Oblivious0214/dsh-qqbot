@@ -53,6 +53,7 @@ export class AutoReplyController {
     if (!row.enabled) return this.view(session)
     const now = this.port.now()
     if (now - row.lastSeen > LEASE_MS) return this.stop(session, '页面已离开或连接中断，请重新开启。')
+    if (input.activity < row.activity) return this.view(session)
     row.lastSeen = now
     const available = this.port.availability(session)
     if (!available.allowed) return this.stop(session, '会话已关闭、归档或不可用。')

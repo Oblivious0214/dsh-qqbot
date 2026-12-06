@@ -3,13 +3,21 @@
  * 多个 qqbot 会话各自接入、各自断开（docs/architecture.md 第 5 节）。
  */
 
+import { randomUUID } from 'node:crypto'
 import type { SessionRole, ToySessionView, ToySettings } from './api-types.ts'
 import { deviceRules, type DeviceStatus } from './core/rules.ts'
 import type { Proactivity } from './core/safety.ts'
 
 export type { SessionRole } from './api-types.ts'
 
+export class ClaimConflict extends Error {
+  constructor(readonly owner: ToySessionView) { super('session.claim.conflict') }
+}
+
 interface SessionState {
+  claim: string
+  ownerId: string
+  expires: number
   status: DeviceStatus
 }
 
@@ -29,16 +37,33 @@ export class SessionStates {
     private readonly role: (id: string) => SessionRole | undefined = () => undefined,
   ) {}
 
-  attach(id: string, status: DeviceStatus): void {
+  private active(id: string) {
+    const state = this.sessions.get(id)
+    if (state && state.expires <= Date.now()) { this.sessions.delete(id); return undefined }
+    return state
+  }
+
+  owns(id: string, claim: unknown): boolean {
+    const owner = this.active(id)
+    return owner !== undefined && claim === `${owner.claim}.${owner.ownerId}`
+  }
+
+  matchesAttempt(id: string, attempt: unknown): boolean {
+    return typeof attempt === 'string' && this.active(id)?.claim === attempt
+  }
+
+  renew(id: string, claim: unknown): void {
+    if (this.owns(id, claim)) this.sessions.get(id)!.expires = Date.now() + 60000
+  }
+
+  attach(id: string, status: DeviceStatus, claim: string, replace?: unknown): void {
     if (this.settings().enabled === false) throw new Error('联动已关闭')
     if (!this.settings().authorized) throw new Error('请先完成首次授权')
-    const existing = this.sessions.get(id)
-    if (existing !== undefined) {
-      existing.status = status
-      return
-    }
-    if (this.sessions.size >= MAX_SESSIONS) throw new Error('接入的会话过多，请先断开其他会话')
-    this.sessions.set(id, { status })
+    const existing = this.active(id)
+    if (replace !== existing?.ownerId) throw new ClaimConflict(this.view(id))
+    for (const key of this.sessions.keys()) this.active(key)
+    if (!existing && this.sessions.size >= MAX_SESSIONS) throw new Error('接入的会话过多，请先断开其他会话')
+    this.sessions.set(id, { status, claim, ownerId: randomUUID(), expires: Date.now() + 60000 })
   }
 
   setStatus(id: string, status: DeviceStatus): void {
@@ -65,7 +90,7 @@ export class SessionStates {
   }
 
   status(id: string): DeviceStatus | undefined {
-    return this.sessions.get(id)?.status
+    return this.active(id)?.status
   }
 
   /** 每次现读角色卡的档位；没有设置时为低自主性。 */
@@ -75,7 +100,7 @@ export class SessionStates {
 
   /** 登记给 qqbot 的规则。未接入的会话为空串，规则不出现在它的提示词里。角色偏好每次现读。 */
   rules(id: string): string {
-    if (!this.sessions.has(id)) return ''
+    if (!this.active(id)) return ''
     const settings = this.settings()
     const role = this.role(id)
     return deviceRules({
@@ -86,11 +111,12 @@ export class SessionStates {
   }
 
   view(id: string): ToySessionView {
-    const status = this.status(id)
+    const state = this.active(id)
+    const status = state?.status
     const role = this.role(id)
     return {
       attached: status !== undefined,
-      ...status === undefined ? {} : { status },
+      ...state === undefined ? {} : { status: state.status, ownerId: state.ownerId },
       proactivity: this.proactivity(id),
       ...role === undefined ? {} : { role },
       rules: this.rules(id),

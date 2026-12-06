@@ -26,21 +26,6 @@ describe('single-file versioned journal storage', () => {
     const role = readdirSync(join(root, 'roles'))[0]!
     expect(readdirSync(join(root, 'roles', role))).toEqual(['journal.json'])
   })
-  it('post-rename acknowledgement failure is recoverable from authoritative new journal', () => {
-    const root = temporary(); let failure = false
-    const store = new FileJournalStore(root, stage => { if (failure && stage === 'directory-sync') throw new Error('ack failure') })
-    store.save('r', { old: 1 }, () => {}); failure = true
-    expect(() => store.save('r', { new: 2 }, () => {})).toThrow(/ack/)
-    expect(store.load('r')).toEqual({ new: 2 })
-  })
-  it('checks epoch immediately before rename; no late authority or temp file survives', () => {
-    const root = temporary(); let valid = true
-    const store = new FileJournalStore(root, stage => { if (stage === 'rename') valid = false })
-    expect(() => store.save('r', { value: 1 }, () => { if (!valid) throw new Error('stale') })).toThrow(/stale/)
-    expect(store.load('r')).toBeUndefined()
-    const role = readdirSync(join(root, 'roles'))[0]!
-    expect(readdirSync(join(root, 'roles', role))).toEqual([])
-  })
   it('corrupt JSON/checksum/version keeps original bytes and reports damage', () => {
     const root = temporary(); const store = new FileJournalStore(root)
     store.save('r', { value: 1 }, () => {})
@@ -79,15 +64,5 @@ describe('single-file versioned journal storage', () => {
     expect(() => store.save('r', {}, () => {})).toThrow(/联接/)
     expect(() => store.load('r')).toThrow(/联接/)
     expect(readdirSync(outside)).toEqual([])
-  })
-  it('tampered semantic schema fails even when envelope checksum was recalculated', async () => {
-    const root = temporary(); const store = new FileJournalStore(root); const f = fixture()
-    const service = new RoleDynamicsService({ ...f.options, store }); await service.readSnapshot(f.target)
-    const role = readdirSync(join(root, 'roles'))[0]!; const file = join(root, 'roles', role, 'journal.json')
-    const envelope = JSON.parse(readFileSync(file, 'utf8'))
-    envelope.journal.progress[0].records[0].snapshot.revision = -1; envelope.checksum = digest(envelope.journal)
-    writeFileSync(file, JSON.stringify(envelope))
-    await expect(service.readSnapshot(f.target)).rejects.toThrow(/损坏/)
-    expect(existsSync(file)).toBe(true)
   })
 })

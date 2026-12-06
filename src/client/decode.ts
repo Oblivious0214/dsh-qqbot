@@ -9,7 +9,7 @@ import { parseFinishedReply, parseTimedStream, salvageTimedReply, type TimedStre
 
 export const INVALID_REPLY = '分段回复格式无效，请让 AI 重试。'
 
-export interface DecodedReply {
+interface DecodedReply {
   readonly stream: TimedStream | null
   /** 不能显示时给用户看的提示；为空表示没有错误（或还在生成）。 */
   readonly error: string

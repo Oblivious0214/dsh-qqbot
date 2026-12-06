@@ -30,6 +30,7 @@ class HostApi implements ToyApi {
 class FakeSegments implements QqbotSegments {
   hooks: SegmentHooks | undefined
   register(hooks: SegmentHooks) { this.hooks = hooks; return () => { this.hooks = undefined } }
+  received() { return new Map<string, number>() }
   pause() { return () => {} }
   show(session: string, reply: string, stages: SegmentStage[]) {
     stages.forEach((stage, i) => this.hooks?.revealed?.(session, reply, i, stage, i === stages.length - 1 ? undefined : 1000))
@@ -373,13 +374,6 @@ describe('高潮消息', () => {
     expect(r.sent[1]!.text).toContain('45 秒')
   })
 
-  it('段数随秒数增加，有上下限', () => {
-    expect(climaxText({ ...DEFAULT_BURST, seconds: 5 })).toContain('约 4 段')
-    expect(climaxText({ ...DEFAULT_BURST, seconds: 60 })).toContain('约 20 段')
-    expect(climaxText({ ...DEFAULT_BURST, seconds: 120 })).toContain('约 30 段')
-    expect(aftercareText({ ...DEFAULT_BURST, aftercareSeconds: 60 })).toContain('约 15 段')
-  })
-
   it('刺激结束后停止时，消息不提温存', () => {
     const text = climaxText({ seconds: 20, after: 'stop', aftercareSeconds: 60 })
     expect(text).toContain('20 秒')
@@ -412,28 +406,6 @@ describe('高潮消息', () => {
     const api = new HostApi()
     api.host.settings.save({ ...defaultSettings(), enabled: true, authorized: true })
     api.host.prompter = recorder().prompter
-    await expect(api.post({ action: 'session.climax', session: 's2' })).rejects.toThrow(/尚未接入/)
-  })
-
-  it('用户改写的通知按当前时长填入秒数和段数', async () => {
-    const { controller, api, clock } = await setup({ burst: { seconds: 9, after: 'aftercare', aftercareSeconds: 8 }, climaxPrompts: { climax: '冲 {秒数} 秒，写 {段数} 段', aftercare: '歇 {秒数} 秒，写 {段数} 段' } })
-    const r = recorder()
-    api.host.prompter = r.prompter
-    await controller.burst()
-    await clock.advance(9001)
-    await Promise.resolve()
-    expect(r.sent.map(m => m.text)).toEqual(['冲 9 秒，写 4 段', '歇 8 秒，写 3 段'])
-  })
-
-  it('通知设置只保存改过的项，空文本和未知项被拒绝', () => {
-    const base = { ...defaultSettings(), authorized: true }
-    expect(parseSettings({ ...base, climaxPrompts: { climax: DEFAULT_CLIMAX_PROMPTS.climax, aftercare: '新的' } }).climaxPrompts).toEqual({ aftercare: '新的' })
-    expect(parseSettings({ ...base, climaxPrompts: { climax: DEFAULT_CLIMAX_PROMPTS.climax } }).climaxPrompts).toBeUndefined()
-    expect(() => parseSettings({ ...base, climaxPrompts: { climax: '  ' } })).toThrow()
-    expect(() => parseSettings({ ...base, climaxPrompts: { other: 'x' } })).toThrow()
-  })
-
-  it('默认温存 60 秒', () => {
-    expect(DEFAULT_BURST.aftercareSeconds).toBe(60)
+    await expect(api.post({ action: 'session.climax', session: 's2' })).rejects.toThrow(/session.claim.conflict/)
   })
 })

@@ -6,13 +6,21 @@ import type { SessionRole, ToySessionView, ToySettings } from './api-types.ts';
 import { type DeviceStatus } from './core/rules.ts';
 import type { Proactivity } from './core/safety.ts';
 export type { SessionRole } from './api-types.ts';
+export declare class ClaimConflict extends Error {
+    readonly owner: ToySessionView;
+    constructor(owner: ToySessionView);
+}
 export declare function validSessionId(value: unknown): value is string;
 export declare class SessionStates {
     private readonly settings;
     private readonly role;
     private readonly sessions;
     constructor(settings: () => ToySettings, role?: (id: string) => SessionRole | undefined);
-    attach(id: string, status: DeviceStatus): void;
+    private active;
+    owns(id: string, claim: unknown): boolean;
+    matchesAttempt(id: string, attempt: unknown): boolean;
+    renew(id: string, claim: unknown): void;
+    attach(id: string, status: DeviceStatus, claim: string, replace?: unknown): void;
     setStatus(id: string, status: DeviceStatus): void;
     detach(id: string): void;
     /** 设置保存后调用：撤回授权时全部退出。 */

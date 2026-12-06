@@ -29,6 +29,7 @@ export interface UiSettings {
     readonly hideCommands: boolean;
     readonly hideStats: boolean;
     readonly hideThinking: boolean;
+    readonly hideImagePromptCopy: boolean;
     /** 背景图片作为特殊色板启用；切换普通色板时保留已上传图片。 */
     readonly backgroundEnabled: boolean;
     readonly backgroundFit: BackgroundFit;

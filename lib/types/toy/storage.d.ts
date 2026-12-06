@@ -8,5 +8,6 @@ export declare function dataDir(home?: string): string;
 export type Warn = (message: string) => void;
 /** 读 JSON。不存在时返回 undefined；坏文件改名为 `.corrupt` 留给用户检查。 */
 export declare function readJson(file: string, warn: Warn): unknown;
+export declare function quarantine(file: string, warn: Warn): void;
 export declare function writeJson(file: string, value: unknown): void;
 export declare function isRecord(value: unknown): value is Record<string, unknown>;

@@ -162,7 +162,7 @@ function PasswordDialog({ busy, error, onCancel, onUnlock }: {
 
 function messageOf(error: unknown): string { return error instanceof Error ? error.message : String(error) }
 
-const promptLabels: Record<string, string> = { optimizer: '绘图改写', appearanceRefine: '外观提炼', toolDescription: '画图工具说明',
+const promptLabels: Record<string, string> = { optimizer: '绘图改写', optimizerExtra: '改写通用附加提示词', appearanceRefine: '外观提炼', toolDescription: '画图工具说明',
   toolParamDescription: '画图工具参数说明', appearanceRequired: '缺少外观的引导词' }
 const settingLabels: Record<string, string> = { ratio: '图片比例', promptStyle: '改写风格', 'hamubox.model': 'HamuBox 工作流',
   'hamubox.resolution': 'HamuBox 分辨率', 'hamubox.queue': 'HamuBox 队列', 'hamubox.tuning': 'HamuBox 底模、画风与采样设置' }

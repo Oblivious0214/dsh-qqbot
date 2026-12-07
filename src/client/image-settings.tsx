@@ -74,6 +74,7 @@ function CredentialField({ label, hasKey, changing, value, placeholder, onChange
 
 const labels: Record<PromptKey, string> = {
   optimizer: '绘图提示词改写模板',
+  optimizerExtra: '改写通用附加提示词',
   appearanceRefine: '角色外观提炼模板',
   toolDescription: '主模型画图工具说明',
   toolParamDescription: '主模型画面参数说明',
@@ -425,13 +426,36 @@ export function ImageSettingsPage({ roles, ui, guide, onBusy, onDirty }: {
     <div className="ql-note">尺寸按图片比例换算，单张不超过 1024×1024 像素，采样 28 步。每张图都要你在对话气泡里点「提交到 HamuBox」后才会生成。</div>
   )
 
-  const activePromptValue = edits[selectedPrompt] ?? previewPrompts[selectedPrompt]
-  const activePromptChanged = activePromptValue !== previewPrompts[selectedPrompt]
-  const activePromptSuffix = draft.customPrompts[selectedPrompt]
-    ? ' · 已修改'
-    : selectedPrompt === 'optimizer'
-      ? ` · 当前默认（${styleNames[style]}）`
-      : ''
+  function promptEditor(key: PromptKey, current: string, custom: boolean) {
+    const extra = key === 'optimizerExtra'
+    const value = edits[key] ?? current
+    const changed = value !== current
+    const suffix = extra ? '' : custom ? ' · 已修改' : key === 'optimizer' ? ` · 当前默认（${styleNames[style]}）` : ''
+    const label = labels[key] + suffix
+    return <Fragment key={key}>
+      <div className="qq-prompt-editor-head"><strong>{label}</strong></div>
+      <TextEditor
+        fold={false}
+        label={label}
+        value={value}
+        placeholder={extra ? '留空则不附加；可填写全局画图改写规则或通用前置指令' : undefined}
+        maxLength={promptLimit(key)}
+        dirty={changed}
+        saving={savingPrompt === key}
+        saveDisabled={!extra && !value.trim()}
+        before={extra
+          ? <p className="ql-note">默认留空。填写后会前置拼在当前生效的画图改写提示词之前，不影响按底模自动切换内置模板；支持随配置包导入导出。</p>
+          : key === 'optimizer'
+            ? <p className="ql-note">模板里包含安全规则和输出格式。修改时请保留只输出 prompt 和 negativePrompt 两个字段的 JSON，否则画图会报错。</p>
+            : (key === 'toolDescription' || key === 'toolParamDescription') && <p className="ql-note">修改后会触发一次对话缓存重建</p>}
+        onChange={next => setEdits(current => ({ ...current, [key]: next }))}
+        onCancel={() => setEdits(current => { const updated = { ...current }; delete updated[key]; return updated })}
+        resetDisabled={!custom && !changed}
+        onReset={() => { void savePrompt(key, null) }}
+        onSave={() => { void savePrompt(key, value) }}
+      />
+    </Fragment>
+  }
 
   return <div className="ql-main">
     <div className="ql-form ql-editor" data-qqbot-image-settings="">
@@ -760,7 +784,7 @@ export function ImageSettingsPage({ roles, ui, guide, onBusy, onDirty }: {
 
             <div className="qq-prompt-workspace">
               <div className="qq-prompt-list" role="tablist" aria-label="选择提示词条目">
-                {PROMPT_KEYS.map(key => {
+                {PROMPT_KEYS.filter(key => key !== 'optimizerExtra').map(key => {
                   const val = edits[key] ?? previewPrompts[key]
                   const changed = val !== previewPrompts[key]
                   return <button
@@ -779,27 +803,8 @@ export function ImageSettingsPage({ roles, ui, guide, onBusy, onDirty }: {
               </div>
 
               <div className="qq-prompt-editor">
-                <div className="qq-prompt-editor-head">
-                  <strong>{labels[selectedPrompt]}{activePromptSuffix}</strong>
-                </div>
-                <TextEditor
-                  key={selectedPrompt}
-                  fold={false}
-                  label={labels[selectedPrompt] + activePromptSuffix}
-                  value={activePromptValue}
-                  maxLength={promptLimit(selectedPrompt)}
-                  dirty={activePromptChanged}
-                  saving={savingPrompt === selectedPrompt}
-                  saveDisabled={!activePromptValue.trim()}
-                  before={selectedPrompt === 'optimizer'
-                    ? <p className="ql-note">模板里包含安全规则和输出格式。修改时请保留只输出 prompt 和 negativePrompt 两个字段的 JSON，否则画图会报错。</p>
-                    : (selectedPrompt === 'toolDescription' || selectedPrompt === 'toolParamDescription') && <p className="ql-note">修改后会触发一次对话缓存重建</p>}
-                  onChange={next => setEdits(current => ({ ...current, [selectedPrompt]: next }))}
-                  onCancel={() => setEdits(current => { const updated = { ...current }; delete updated[selectedPrompt]; return updated })}
-                  resetDisabled={!draft.customPrompts[selectedPrompt] && !activePromptChanged}
-                  onReset={() => { void savePrompt(selectedPrompt, null) }}
-                  onSave={() => { void savePrompt(selectedPrompt, activePromptValue) }}
-                />
+                {selectedPrompt === 'optimizer' && promptEditor('optimizerExtra', previewPrompts.optimizerExtra, draft.customPrompts.optimizerExtra)}
+                {promptEditor(selectedPrompt, previewPrompts[selectedPrompt], draft.customPrompts[selectedPrompt])}
               </div>
             </div>
             {feedback('advanced')}

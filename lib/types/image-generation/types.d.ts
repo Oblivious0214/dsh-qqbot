@@ -89,7 +89,7 @@ export interface ImageSettings {
     appearances: Record<string, string>;
     promptStyle?: PromptStyle;
 }
-export declare const PROMPT_KEYS: readonly ["optimizer", "appearanceRefine", "toolDescription", "toolParamDescription", "appearanceRequired"];
+export declare const PROMPT_KEYS: readonly ["optimizer", "optimizerExtra", "appearanceRefine", "toolDescription", "toolParamDescription", "appearanceRequired"];
 export type PromptKey = typeof PROMPT_KEYS[number];
 export type PromptValues = Record<PromptKey, string>;
 export declare const promptLimit: (key: PromptKey) => 500 | 4000;

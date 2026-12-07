@@ -9,7 +9,7 @@ export interface ImagePrompts {
 }
 type RewriteLlm = Pick<Context['llm'], 'stream'> & Partial<Pick<Context['llm'], 'prepareCall'>>;
 export declare function safeImageDiagnostic(error: unknown): string;
-export declare function optimizeWithHost(llm: RewriteLlm, route: ImageModelRoute | undefined, input: ImageInput, signal: AbortSignal, template?: string): Promise<ImagePrompts | undefined>;
+export declare function optimizeWithHost(llm: RewriteLlm, route: ImageModelRoute | undefined, input: ImageInput, signal: AbortSignal, template?: string, optimizerExtra?: string): Promise<ImagePrompts | undefined>;
 export declare function hostText(llm: RewriteLlm, route: ImageModelRoute | undefined, input: object, signal: AbortSignal, system: string, reminder?: string): Promise<string>;
 export declare class InvalidImagePrompts extends Error {
     constructor();

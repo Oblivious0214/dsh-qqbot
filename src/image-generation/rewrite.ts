@@ -51,12 +51,15 @@ class ImageModelFailure extends Error {
 }
 const MAX_TOKENS = 4096
 
-export async function optimizeWithHost(llm: RewriteLlm, route: ImageModelRoute | undefined, input: ImageInput, signal: AbortSignal, template = OPTIMIZER_TEMPLATE) {
-  const first = await hostText(llm, route, input, signal, template)
+export async function optimizeWithHost(llm: RewriteLlm, route: ImageModelRoute | undefined, input: ImageInput,
+  signal: AbortSignal, template = OPTIMIZER_TEMPLATE, optimizerExtra = '') {
+  const extra = optimizerExtra.trim()
+  const system = extra ? extra + '\n\n' + template : template
+  const first = await hostText(llm, route, input, signal, system)
   try { return parsePrompts(first) } catch (error) {
     if (!(error instanceof InvalidImagePrompts)) throw error
   }
-  const retry = await hostText(llm, route, input, signal, template,
+  const retry = await hostText(llm, route, input, signal, system,
     '上次输出不是合法 JSON。请只输出 JSON 对象。')
   return parsePrompts(retry)
 }

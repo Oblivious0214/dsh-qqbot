@@ -1,6 +1,6 @@
 import { isRecord } from './json-record.ts'
 import { parseSingleLora } from './image-generation/hamubox-lora.ts'
-import { parseBaseModel, parseFlexRecipe, parseTuning, promptValue, string, type Stored } from './image-generation/settings.ts'
+import { defaultPrompts, parseBaseModel, parseFlexRecipe, parseTuning, promptValue, string, type Stored } from './image-generation/settings.ts'
 import { ASPECT_RATIOS, FLEX_MODELS, FLEX_QUEUES, FLEX_RESOLUTIONS, HAMU_MODELS, PROMPT_KEYS, PROMPT_STYLES,
   type FlexModel, type HamuSettings, type ImageSettings, type PromptKey, type PromptValues, type FlexRecipes, recipesFor } from './image-generation/types.ts'
 
@@ -99,7 +99,8 @@ export function parsePackageRoleImage(value: unknown): PackageRoleImage {
 
 export function globalPackageImage(settings: Stored): PackageImage {
   const { model, resolution, queue, tuning } = settings.hamubox
-  return { prompts: settings.prompts, settings: { ratio: settings.ratio, promptStyle: settings.promptStyle ?? 'auto',
+  const prompts = { optimizerExtra: defaultPrompts.optimizerExtra, ...settings.prompts }
+  return { prompts, settings: { ratio: settings.ratio, promptStyle: settings.promptStyle ?? 'auto',
     hamubox: { ...(HAMU_MODELS.some(id => id === model) && { model }), resolution, queue, ...(tuning !== undefined && { tuning: parseTuning(tuning) }) } } }
 }
 

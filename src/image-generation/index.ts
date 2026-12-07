@@ -135,10 +135,10 @@ export function apply(ctx: Context) {
         if (flex && recipesFor(snapshot.hamubox, role.id)?.[flex]?.modelFile?.selectable === false) throw new ImageInputError('这个底模文件目前不可用，移除后才能画图。')
       }
       const { job, fresh } = jobs.create(captured.owner, role.name, role.id, snapshot, revision(snapshot,snapshot.backend))
-      const template = promptsFor(snapshot).optimizer
+      const { optimizer, optimizerExtra } = promptsFor(snapshot)
       if (fresh) jobs.launch(job, key, () => checkPolling(agent,snapshot.backend,revision(snapshot,snapshot.backend)), {
         signal: taskSignal,
-        run: rewriteSignal => optimizeWithHost(ctx.llm,route,input,rewriteSignal,template),
+        run: rewriteSignal => optimizeWithHost(ctx.llm,route,input,rewriteSignal,optimizer,optimizerExtra),
         beforeSubmit: async () => {
           const current = await keyFor(snapshot.backend)
           const latest = await readImageHistory(query, agent)
@@ -167,7 +167,8 @@ export function apply(ctx: Context) {
       novelai:{model:settings.novelai.model,proxy:settings.novelai.proxy},comfyui:{...comfy,nodes,count:nodes.length},
       promptStyle:settings.promptStyle ?? 'auto',effectivePromptStyle:style,
       prompts:promptsFor(settings),defaultPrompts:{...defaultPrompts,optimizer:optimizerTemplates[style]},
-      hasKey:!!key,hasToken:!!token,customPrompts:Object.fromEntries(PROMPT_KEYS.map(k=>[k,Object.hasOwn(settings.prompts,k)]))})
+      hasKey:!!key,hasToken:!!token,customPrompts:Object.fromEntries(PROMPT_KEYS.map(k=>[k,
+        k === 'optimizerExtra' ? Boolean(settings.prompts[k]) : Object.hasOwn(settings.prompts,k)]))})
   }
   async function editSettings(body: Record<string, unknown>) {
     if (configuring) return json({ message: '画图设置正在保存' }, 409)

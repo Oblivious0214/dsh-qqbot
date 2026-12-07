@@ -81,7 +81,7 @@ export interface ImageSettings {
   appearances: Record<string, string>
   promptStyle?: PromptStyle
 }
-export const PROMPT_KEYS = ['optimizer', 'appearanceRefine', 'toolDescription', 'toolParamDescription', 'appearanceRequired'] as const
+export const PROMPT_KEYS = ['optimizer', 'optimizerExtra', 'appearanceRefine', 'toolDescription', 'toolParamDescription', 'appearanceRequired'] as const
 export type PromptKey = typeof PROMPT_KEYS[number]
 export type PromptValues = Record<PromptKey, string>
 export const promptLimit = (key: PromptKey) => key === 'toolParamDescription' ? 500 : 4000

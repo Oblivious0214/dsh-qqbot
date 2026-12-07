@@ -217,7 +217,7 @@ describe('portable image settings', () => {
     const next = loadSettings(file, vi.fn())
     expect(next).toMatchObject({ ratio: '16:9', hamubox: { queue: 'default', resolution: '1536p' },
       enabled: true, proxy: stored.proxy, 'openai-images': { baseUrl: stored['openai-images'].baseUrl } })
-    expect(promptsFor(next)).toEqual(image.prompts)
+    expect(promptsFor(next)).toEqual({ ...image.prompts, optimizerExtra: '' })
     const saved = JSON.parse(readFileSync(file, 'utf8'))
     expect(saved.legacyPrivate).toBe('localhost-only')
     expect(saved).not.toHaveProperty('mode')
@@ -226,6 +226,31 @@ describe('portable image settings', () => {
     expect(output.image).toMatchObject(image)
     expect(JSON.stringify(output)).not.toMatch(/example\.com|1080|legacyPrivate|"queue":"priority"/)
     expect(output.image?.settings).not.toHaveProperty('enabled')
+  })
+
+  it('round-trips the optional optimizer prefix, including explicit clearing, and accepts legacy packages', () => {
+    const { dir, data: d } = data()
+    const file = join(dir, 'image-connection.json')
+    const load = () => loadSettings(file, vi.fn())
+    const exported = () => serializeConfigurationPackage(libraryView(d), 'all', load())
+    const withExtra = (optimizerExtra: unknown) => ({ ...pure, image: { prompts: { optimizerExtra } } })
+
+    expect(apply(d, pure).image).toBe(true)
+    expect(exported().image?.prompts).toMatchObject({ optimizerExtra: '', optimizer: image.prompts.optimizer })
+    const extra = 'x'.repeat(4000)
+    expect(apply(d, withExtra(extra)).image).toBe(true)
+    expect(exported().image?.prompts?.optimizerExtra).toBe(extra)
+    expect(apply(d, pure).image).toBe(true)
+    expect(exported().image?.prompts?.optimizerExtra).toBe(extra)
+
+    for (const invalid of [extra + 'x', 12, null]) {
+      expect(() => parseConfigurationPackage(withExtra(invalid))).toThrow('提示词为空或过长')
+    }
+    const clear = withExtra('')
+    expect(previewConfiguration(d, clear, options).image?.prompts).toEqual(['optimizerExtra'])
+    expect(apply(d, clear).image).toBe(true)
+    expect(load().prompts.optimizerExtra).toBe('')
+    expect(exported().image?.prompts).toMatchObject({ optimizerExtra: '', optimizer: image.prompts.optimizer })
   })
 
   it('binds imported image data to new IDs, overwrites by existing ID, rolls back all writes and clears image data on removal', () => {

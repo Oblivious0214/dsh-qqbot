@@ -61,6 +61,7 @@ it('preserves old settings and revisions independently of malformed fields',()=>
   const settings=loadSettings(file,warn)
   expect(settings).toMatchObject({...old,appearances:{cat:'灰'},backend:'hamubox'})
   expect(settings.appearances).not.toHaveProperty('bad')
+  expect(promptsFor(settings).optimizerExtra).toBe('')
   expect(JSON.parse(readFileSync(file,'utf8')).text).toEqual(old.text)
   expect(loadSettings(file,warn)).toEqual(settings)
   expect(warn).toHaveBeenCalled()
@@ -310,6 +311,30 @@ it('uses the four built-in templates with distinct mock outputs and compact nega
   expect(optimizerTemplates.anima).toContain('画面属于常规清新内容时补上 safe')
 })
 
+it('prepends the optional rewrite prefix without changing automatic or custom template selection', async () => {
+  const stream = vi.fn(modelOutput('{"prompt":"cat"}'))
+  const settings = defaults()
+  const rewrite = async (system: string) => {
+    const { optimizer, optimizerExtra } = promptsFor(settings)
+    await optimizeWithHost({ stream }, rewriteRoute, rewriteInput, new AbortController().signal, optimizer, optimizerExtra)
+    expect(stream).toHaveBeenLastCalledWith(expect.objectContaining({ system }))
+  }
+
+  await rewrite(optimizerTemplates.anima)
+  settings.prompts.optimizerExtra = ' \n\t'
+  await rewrite(optimizerTemplates.anima)
+  settings.prompts.optimizerExtra = '  Keep the setting consistent.\n'
+  await rewrite('Keep the setting consistent.\n\n' + optimizerTemplates.anima)
+  settings.hamubox.model = illustrious
+  await rewrite('Keep the setting consistent.\n\n' + optimizerTemplates.tags)
+  settings.prompts.optimizer = 'Use this custom template.'
+  await rewrite('Keep the setting consistent.\n\nUse this custom template.')
+  stream.mockImplementationOnce(modelOutput('invalid JSON'))
+  await rewrite('Keep the setting consistent.\n\nUse this custom template.')
+  expect(stream).toHaveBeenNthCalledWith(stream.mock.calls.length - 1,
+    expect.objectContaining({ system: 'Keep the setting consistent.\n\nUse this custom template.' }))
+})
+
 const rewriteInput = { ...input, recentMessages: [], character: { name: '灰', appearance: '棕发' } }
 const rewriteRoute = { model: 'mock', provider: 'mock' }
 
@@ -552,6 +577,16 @@ it('persists each prompt separately, restores defaults and exposes only configur
     expect(restored.prompts[key]).toBe(initial.prompts[key])
     expect(restored.customPrompts[key]).toBe(false)
   }
+  const saveExtra = (value: unknown) => request({ action: 'save-prompt', key: 'optimizerExtra', value })
+  const limit = 'x'.repeat(4000)
+  expect((await saveExtra(limit)).status).toBe(200)
+  for (const invalid of [limit + 'x', 1]) expect((await saveExtra(invalid)).status).toBe(400)
+  const file = join(home, 'qqbot', 'image-connection.json')
+  expect(loadSettings(file, vi.fn()).prompts.optimizerExtra).toBe(limit)
+  const cleared = await (await saveExtra('')).json()
+  expect(cleared.prompts.optimizerExtra).toBe('')
+  expect(cleared.customPrompts.optimizerExtra).toBe(false)
+  expect(promptsFor(loadSettings(file, vi.fn())).optimizerExtra).toBe('')
 
   for (const [backend, credential] of [['hamubox', { key: 'mock-key' }], ['novelai', { token: 'mock-token' }]] as const) {
     expect((await request({ action: 'save', enabled: true, backend })).status).toBe(200)
@@ -564,7 +599,6 @@ it('persists each prompt separately, restores defaults and exposes only configur
   const incomplete = await request({ action: 'save', backend: 'comfyui', comfyui: { positive: '' } })
   expect(incomplete.status).toBe(200)
   expect(await available()).toBe(false)
-  const file = join(home, 'qqbot', 'image-connection.json')
   expect(loadSettings(file, vi.fn())).toMatchObject({ version: 1, enabled: true, backend: 'comfyui', comfyui: { workflow, positive: '' } })
   for (const comfyui of [{ positive: 'missing' }, { positive: 'p', negative: 'p' }]) {
     expect((await request({ action: 'save', comfyui })).status).toBe(400)
@@ -634,6 +668,7 @@ it('regenerates a rejected HamuBox image using cleaned frozen LoRA triggers, and
   vi.stubGlobal('fetch', fetcher)
   stream.mockImplementation(modelOutput('{"prompt":"cat","negativePrompt":"blur"}'))
   expect((await request({ action: 'save', enabled: true, key: 'test-key', appearances: { cat: '银发' } })).status).toBe(200)
+  expect((await request({ action: 'save-prompt', key: 'optimizerExtra', value: 'Describe the ambient light.' })).status).toBe(200)
   const triggers = 'frills  推荐强度/strength:1.0，cross-hatch_2, 说明文字, 推荐强度/strength:0.9, recommended strength:0.8'
   expect((await request({ action: 'save-role-image', roleId: 'cat', recipe: { model: anima, roleLora: { ...roleLora, triggers } } })).status).toBe(200)
   const list = async (): Promise<ImageJobView[]> => (await (await post(IMAGE_PATH, '?session=cat')).json()).jobs
@@ -656,6 +691,7 @@ it('regenerates a rejected HamuBox image using cleaned frozen LoRA triggers, and
     loras: [{ id: roleLora.id, strength: roleLora.strength }] })
   expect(payloads[1]).toEqual(payloads[0])
   expect(stream).toHaveBeenCalledOnce()
+  expect(stream.mock.lastCall?.[0].system).toBe('Describe the ambient light.\n\n' + optimizerTemplates.anima)
   const modelInput = JSON.parse(stream.mock.lastCall?.[0].messages[0].content[0].text)
   expect(modelInput.character.loraTriggers).toBe('frills, cross-hatch_2')
   pending.resolve(Response.json({ id: 'second', status: 'completed', outputs: [{ url: 'https://cdn.hamubox.com/image.png' }] }))

@@ -9,7 +9,7 @@ import { IMAGE_DESCRIPTION, IMAGE_PARAMETERS, APPEARANCE_REQUIRED_MESSAGE } from
 import { ImageInputError, BASE_MODELS, FLEX_MODELS, type FlexTuning, type ModelTuning, HAMU_MODELS, FLEX_RESOLUTIONS, FLEX_QUEUES, MODELS, PROMPT_KEYS, PROMPT_STYLES, ASPECT_RATIOS, promptLimit, type ImageSettings, type PromptStyle, type PromptValues } from './types.ts'
 import { effectivePromptStyle, optimizerTemplates } from './prompt-styles.ts'
 import type { HamuBaseModel, FlexModel, FlexRecipe, FlexRecipes, RoleRecipes } from './types.ts'
-export const defaultPrompts: PromptValues = { optimizer: OPTIMIZER_TEMPLATE, appearanceRefine: APPEARANCE_REFINE_TEMPLATE, toolDescription: IMAGE_DESCRIPTION, toolParamDescription: IMAGE_PARAMETERS.properties.prompt.description, appearanceRequired: APPEARANCE_REQUIRED_MESSAGE }
+export const defaultPrompts: PromptValues = { optimizer: OPTIMIZER_TEMPLATE, optimizerExtra: '', appearanceRefine: APPEARANCE_REFINE_TEMPLATE, toolDescription: IMAGE_DESCRIPTION, toolParamDescription: IMAGE_PARAMETERS.properties.prompt.description, appearanceRequired: APPEARANCE_REQUIRED_MESSAGE }
 export interface Stored extends ImageSettings {
   'openai-images': ImageSettings['openai-images'] & {generation:string}
   version: 1; generation: string; prompts: Partial<PromptValues>
@@ -24,7 +24,9 @@ export function isDefaultPrompt(key: keyof PromptValues, value: unknown) {
   return value === defaultPrompts[key] || (key === 'optimizer' && Object.values(optimizerTemplates).some(template => template === value))
 }
 export function promptValue(key: keyof PromptValues, value: unknown): string {
-  if (typeof value !== 'string' || !value.trim() || value.length > promptLimit(key)) throw new ImageInputError('提示词为空或过长')
+  if (typeof value !== 'string' || value.length > promptLimit(key) || (key !== 'optimizerExtra' && !value.trim())) {
+    throw new ImageInputError('提示词为空或过长')
+  }
   return value
 }
 export function string(value: unknown,max:number) {

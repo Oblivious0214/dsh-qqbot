@@ -38,6 +38,11 @@ export declare class QqbotData implements QqbotContent {
     readonly presets: JailbreakStore;
     private readonly warn;
     readonly memories: MemoryStore;
+    /** 仅在用户主动换人或把记忆应用到已有快照后通知界面。 */
+    private readonly changes;
+    onContextChange(listener: (id: string, kind: 'persona' | 'memory', previous: string) => void): () => void;
+    private changed;
+    selectRole(id: string, role: RoleChoice): void;
     constructor(roles: RoleLibrary, bindings: SessionBindings, presets: JailbreakStore, warn: Warn, memories?: MemoryStore);
     /** 会话的选择：有记录用记录，没有记录时用新会话默认角色（不写盘）。 */
     choiceFor(session: QqbotSession): RoleChoice;

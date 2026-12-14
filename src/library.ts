@@ -8,7 +8,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import type { QqbotData } from './content.ts'
 import type {} from './index.ts'
-import { MEME_TOOL } from './format.ts'
+import { memeProvider } from './tool-compat.ts'
 import { LIBRARY_PATH, ROLE_PROACTIVITIES, type RoleProactivity, type LibraryError, type LibraryView } from './library-types.ts'
 import { outcomeMessage } from './memory-coordinator.ts'
 import { normalizeMemory } from './memory-format.ts'
@@ -228,7 +228,7 @@ export function apply(ctx: Context): void {
         if (body.action !== 'import') throw new TypeError('配置导入请求无效')
         const imported = await changeImageSettings(() => importConfigurationWithDynamics(data, body.config, body.options, body.revision, ctx.qqbot.dynamicsHost))
         return json(200, { imported, library: libraryView(data, undefined, {
-          meme: ctx.get('tools')?.get(MEME_TOOL) !== undefined,
+          meme: memeProvider(ctx),
           toy: ctx.qqbot.store.snapshot().extensions.some(entry => entry.name === 'toy'),
         }) })
       } catch (error) {
@@ -269,9 +269,9 @@ export function apply(ctx: Context): void {
           return fail(409, 'failed', error instanceof Error ? error.message : String(error))
         }
       }
-      // 按真实登记判断启用状态，不读安装目录或用户的插件配置。
+      // 按宿主工具根及活动提供方判断，不读安装目录或用户配置。
       return json(200, libraryView(data, saved, {
-        meme: ctx.get('tools')?.get(MEME_TOOL) !== undefined,
+        meme: memeProvider(ctx),
         toy: ctx.qqbot.store.snapshot().extensions.some(entry => entry.name === 'toy'),
       }))
     }),

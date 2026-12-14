@@ -1,37 +1,39 @@
 /** Standing qqbot composition; every agent owns its scoped tool and frozen turn. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { AssembleContext, PromptPresentation } from '@deepseek-ai/dsh-system-prompt'
+import type { AssembleContext } from '@deepseek-ai/dsh-system-prompt'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type {} from '../index.ts'
+import { registerScoped, ptcTool, hasTool } from '../tool-compat.ts'
 import { presetForAgent } from '../agent-preset.ts'
 import { CONTEXT_NAME, CONTEXT_ORDER } from '../order.ts'
+import { runtimeFor } from '../runtime-context.ts'
 import { digest, turnEnd, validStateCall, type HistoryEvent } from './history.ts'
 import { candidateOperation } from './host.ts'
-import { renderModelProjection, UPDATE_DESCRIPTION, UPDATE_PARAMETERS, UPDATE_TOOL } from './model.ts'
+import { renderModelProjection, UPDATE_DECLARATION, UPDATE_DESCRIPTION, UPDATE_PARAMETERS, UPDATE_TOOL } from './model.ts'
 import { DynamicsError, type StateValue, type StateField } from './types.ts'
 import { jsonData, normalizeName, validateValue } from './validate.ts'
 import type { TurnHandle } from './service.ts'
 
 export const name = 'qqbot-role-dynamics'
 export const inject = ['qqbot', 'systemPrompt', 'tools']
-/** rc.5 collapses PTC schemas to run_code and complete removes tools:sdk.
- * Carry only this registered capability's existing declaration in qqbot:prompt. */
+/** PTC 根只列出 run_code。QQ 预设仅补回本步已登记的能力。 */
 export function toolDeclaration(ctx: Context, input: AssembleContext): string {
   if (!input.agent) return ''
-  const tools = ctx.get('tools') as (Context['tools'] & { modeFor?(scope: unknown): string }) | undefined
-  if (tools?.modeFor?.(input.scope) !== 'ptc' || !tools.get(UPDATE_TOOL, input.agent)) return ''
-  return `tools.${UPDATE_TOOL}\n${JSON.stringify({ name: UPDATE_TOOL, description: UPDATE_DESCRIPTION, parameters: UPDATE_PARAMETERS })}`
+  if (!ptcTool(ctx, input, UPDATE_TOOL)) return ''
+  return UPDATE_DECLARATION
 }
 interface Slot {
   start: number; roleId?: string; revision: string; writable: boolean; enabled: boolean
   handle?: TurnHandle; pending?: Promise<TurnHandle | undefined>; error?: unknown
 }
 interface Runtime { agent: Agent; slot?: Slot; unregister?: () => void; blockedStart?: number; disposed: boolean }
-type Rc5Presentation = PromptPresentation & { tools?: { name: string; description: string; parameters: unknown }[] }
+type Rc5Presentation = { contexts: { name: string; text: string; interpolate?: boolean }[]; tools?: { name: string; description: string; parameters: unknown }[] }
 export function apply(ctx: Context): void {
   const host = ctx.qqbot.dynamicsHost, states = new Map<Agent, Runtime>()
   const reset = (state: Runtime) => {
+    const runtime = runtimeFor(state.agent)
+    if (runtime) { runtime.reset(); runtime.turn = undefined }
     if (state.slot) state.blockedStart = state.slot.start
     delete state.slot; state.unregister?.(); delete state.unregister
   }
@@ -58,7 +60,7 @@ export function apply(ctx: Context): void {
     const { roleId, config } = configFor(state.agent)
     state.slot = { start: event.seq, ...(roleId === undefined ? {} : { roleId }), revision: digest(config ?? null),
       enabled: config?.enabled === true, writable: config?.enabled === true && config.fields.some(field => field.visible && field.aiWritable) }
-    if (state.slot.writable) state.unregister = state.agent.ctx.tools.register(tool(state))
+    if (state.slot.writable) state.unregister = registerScoped(state.agent, tool(state))
   }
   const freeze = async (state: Runtime, input: AssembleContext): Promise<TurnHandle | undefined> => {
     if (input.signal?.aborted || state.disposed) throw new Error('动态轮次已取消')
@@ -157,7 +159,11 @@ export function apply(ctx: Context): void {
   })
   ctx.systemPrompt.context({ name: CONTEXT_NAME.ROLE_DYNAMICS, order: CONTEXT_ORDER.ROLE_DYNAMICS,
     required: true, interpolate: false,
-    text: input => { const state = input.agent && states.get(input.agent); return state?.slot?.handle ? renderModelProjection(state.slot.handle.projection) : '' },
+    text: input => {
+      const state = input.agent && states.get(input.agent)
+      if (!state) return ''
+      return runtimeFor(state.agent)?.dynamics() ?? (state.slot?.handle ? renderModelProjection(state.slot.handle.projection) : '')
+    },
   })
   ctx.on('system-prompt/assemble', async (assembly, input, next) => {
     if (!input.agent) return next()
@@ -172,21 +178,25 @@ export function apply(ctx: Context): void {
     const handle = await freeze(state, input)
     const assert = () => { if (state.slot !== current || state.disposed || input.signal?.aborted) throw new Error('动态轮次准入已失效') }
     assert()
-    const text = handle ? renderModelProjection(handle.projection) : ''
+    const runtime = runtimeFor(state.agent)
+    if (runtime) runtime.turn = handle
+    const full = handle ? renderModelProjection(handle.projection) : ''
+    const text = runtime?.dynamics() ?? full
     const replace = (value: Rc5Presentation): Rc5Presentation => {
       const contexts = value.contexts.filter(context => text || context.name !== CONTEXT_NAME.ROLE_DYNAMICS)
         .map(context => context.name === CONTEXT_NAME.ROLE_DYNAMICS ? { ...context, text, interpolate: false } : context)
       if (text && !contexts.some(context => context.name === CONTEXT_NAME.ROLE_DYNAMICS)) contexts.push({ name: CONTEXT_NAME.ROLE_DYNAMICS, text, interpolate: false })
       const tools = value.tools
-      if (current.writable && !state.agent.ctx.tools.get(UPDATE_TOOL, state.agent)) throw new Error('动态状态工具登记已变化')
+      if (current.writable && !hasTool(state.agent.ctx, input, UPDATE_TOOL)) throw new Error('动态状态工具登记已变化')
       if (current.writable && tools && !tools.some(tool => [UPDATE_TOOL, 'run_code'].includes(tool.name))) throw new Error('动态状态工具与请求不一致')
       value.contexts = contexts
       if (tools) value.tools = tools.filter(tool => tool.name !== UPDATE_TOOL || current.writable)
       return value
     }
     replace(assembly as Rc5Presentation)
-    const result = replace(await next() as Rc5Presentation); assert()
-    if (handle) ctx.qqbot.lastDynamics.set(state.agent, text)
+    const result = await next(); replace(result as Rc5Presentation); assert()
+    if (handle) ctx.qqbot.lastDynamics.set(state.agent, full)
+    else ctx.qqbot.lastDynamics.delete(state.agent)
     return result
   })
 }

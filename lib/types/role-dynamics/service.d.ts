@@ -78,6 +78,8 @@ export declare class RoleDynamicsService {
     inspectSnapshot(target: Target): Promise<Snapshot | undefined>;
     private stableContext;
     projectModel(target: Target): Promise<ModelProjection | undefined>;
+    /** 仅为紧邻的已结算轮次提供证据。核对持久日志中的最终候选，稍后再核对实际模型投影。 */
+    private previousUpdates;
     beginTurn(target: Target, turnStart: number): Promise<TurnHandle | undefined>;
     private turnToken;
     private resolve;

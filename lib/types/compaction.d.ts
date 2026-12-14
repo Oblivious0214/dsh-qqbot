@@ -40,11 +40,11 @@ export interface SummaryLlm {
 }
 /** 摘要调用只读 agent 的这几项。 */
 export type SummaryAgent = Pick<Agent, 'options'> & {
-    readonly session: Pick<Agent['session'], 'id' | 'requestHeader' | 'toolHistory'>;
+    readonly session: Pick<Agent['session'], 'id' | 'requestHeader' | 'toolHistory'> & Partial<Pick<Agent['session'], 'snapshotEvents'>>;
 };
 /**
  * 用中文聊天模板生成摘要。目标模型、上限、按模型覆盖的取法和 compaction-basic 相同：
- * 配置的摘要模型 → 最近一次请求的模型 → AgentOptions。
+ * 配置的摘要模型 → 最近一次回答的模型 → 请求头 → AgentOptions。
  */
 export declare function summarizeChat(llm: SummaryLlm, config: SummaryConfig, input: SummarizationInput, agent: SummaryAgent, signal?: AbortSignal): Promise<SummaryResult>;
 /** compaction-basic 换成中文聊天模板。配置项、服务名、自动压缩和 `/compact` 都和原版相同。 */

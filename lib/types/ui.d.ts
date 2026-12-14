@@ -62,5 +62,6 @@ export declare function applyUiAction(data: QqbotData, ui: UiStore, body: unknow
 /** 读图片。地址里带版本号，换图后地址就变了，所以可以让浏览器长期缓存。 */
 export declare function imageResponse(ui: UiStore, request: Request): Response;
 export declare const inject: string[];
+export declare function substantialMemoryEdit(previous: string, current: string): boolean;
 export declare function apply(ctx: Context): void;
 export {};

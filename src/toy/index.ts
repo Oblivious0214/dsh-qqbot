@@ -116,11 +116,14 @@ export class ToyHost {
       const extension = this.registry.extension({ name: 'toy', text: session => this.sessions.rules(session.id) })
       const runtime = this.registry.runtime('device', session => {
         const status = this.sessions.status(session.id)
-        if (status === undefined) return ''
-        const catalog = presetRuntime(this.actionLibrary.value)
-        return catalog === '' ? runtimeLine(status) : `${runtimeLine(status)}\n可选动作：\n${catalog}`
+        return status === undefined ? '' : runtimeLine(status)
       })
-      this.registration = () => { runtime(); extension(); this.roles = undefined }
+      const actions = this.registry.runtime('device-actions', session => {
+        if (this.sessions.status(session.id) === undefined) return ''
+        const catalog = presetRuntime(this.actionLibrary.value)
+        return catalog === '' ? '' : `可选动作：\n${catalog}`
+      })
+      this.registration = () => { actions(); runtime(); extension(); this.roles = undefined }
     }
     if (this.conflict !== conflict) { this.controlEpoch = randomUUID(); this.conflict = conflict; this.changed() }
   }

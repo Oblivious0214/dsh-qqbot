@@ -35,3 +35,4 @@ export declare const UPDATE_PARAMETERS: {
         };
     };
 };
+export declare const UPDATE_DECLARATION: string;

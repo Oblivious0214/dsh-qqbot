@@ -25,7 +25,7 @@ function useUiAction(ui: UiState, onBusy: (busy: boolean) => void) {
   const [error, setError] = useState<string | undefined>()
   const queue = useRef<Promise<unknown>>(Promise.resolve())
   const pending = useRef(0)
-  const failed = useRef<() => Promise<UiAction>>()
+  const failed = useRef<(() => Promise<UiAction>) | undefined>(undefined)
   useEffect(() => () => { onBusy(false) }, [onBusy])
   const run = async (action: () => Promise<UiAction>): Promise<boolean> => {
     pending.current++
@@ -153,7 +153,7 @@ function NumberInput({ value, min, max, step, disabled, onCommit, onEditing }: {
   readonly disabled: boolean; readonly onEditing: (editing: boolean) => void
 }) {
   const [draft, setDraft] = useState<string | undefined>()
-  const draftRef = useRef<string>()
+  const draftRef = useRef<(string) | undefined>(undefined)
   const parsed = Number(draft)
   const invalid = draft !== undefined && (draft.trim() === '' || !Number.isFinite(parsed) || parsed < min || parsed > max)
   const commit = () => {

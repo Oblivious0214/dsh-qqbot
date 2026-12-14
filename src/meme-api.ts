@@ -4,7 +4,7 @@ import type {} from '@deepseek-ai/dsh-tools'
 import type {} from './index.ts'
 import type { QqbotData } from './content.ts'
 import { MEME_SCOPE_PATH } from './meme-scope.ts'
-import { MEME_TOOL } from './format.ts'
+import { memeProvider } from './tool-compat.ts'
 import { presetForAgent } from './agent-preset.ts'
 
 /** 历史回复按当轮角色取图库；最早记录之前的身份未知时不借用后来的角色。 */
@@ -30,7 +30,7 @@ export function apply(ctx: Context): void {
       const data = ctx.qqbot.content
       const agent = ctx.agents.get(session as Parameters<typeof ctx.agents.get>[0])
       if (!agent || presetForAgent(ctx.agentPresets, agent) !== 'qqbot') return Response.json({ memes: [] }, { status: 404 })
-      if (data.bindings.get(session) === undefined || !ctx.tools.get(MEME_TOOL)) return Response.json({ memes: [] })
+      if (data.bindings.get(session) === undefined || !memeProvider(ctx)) return Response.json({ memes: [] })
       data.roles.reload()
       const selection = () => {
         const role = memeRoleAt(data, session, turn)
@@ -40,7 +40,7 @@ export function apply(ctx: Context): void {
       try {
         const result = await ctx.qqbot.memes.read(selected.packs, AbortSignal.any([request.signal, AbortSignal.timeout(15_000)]))
         data.roles.reload()
-        if (!ctx.tools.get(MEME_TOOL) || JSON.stringify(selection()) !== JSON.stringify(selected)) return Response.json({ memes: [] })
+        if (!memeProvider(ctx) || JSON.stringify(selection()) !== JSON.stringify(selected)) return Response.json({ memes: [] })
         return Response.json(result, { headers: { 'cache-control': 'no-store' } })
       } catch {
         return Response.json({ memes: [], message: '读取角色表情失败，请重试。' }, { status: 503 })

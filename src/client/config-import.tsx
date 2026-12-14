@@ -21,7 +21,7 @@ export function ConfigImport({ onClose, onImported }: {
   const input = useRef<HTMLInputElement>(null)
   const submitting = useRef(false)
   const reading = useRef(0)
-  const readAbort = useRef<AbortController>()
+  const readAbort = useRef<(AbortController) | undefined>(undefined)
   const unlocking = useRef(false)
   const [locked, setLocked] = useState<{ file: File; error?: string }>()
   const [fileName, setFileName] = useState('')

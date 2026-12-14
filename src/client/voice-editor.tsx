@@ -60,7 +60,7 @@ function Preview({ voice, draft, autoPlay = false, onStart, onSuccess }: {
   const [text, setText] = useState(PREVIEW_TEXT)
   const [state, setState] = useState<'idle' | 'loading' | 'playing'>('idle')
   const [error, setError] = useState<string>()
-  const current = useRef<{ abort: AbortController; audio?: HTMLAudioElement; url?: string }>()
+  const current = useRef<({ abort: AbortController; audio?: HTMLAudioElement; url?: string }) | undefined>(undefined)
   const stop = () => {
     const playing = current.current
     current.current = undefined

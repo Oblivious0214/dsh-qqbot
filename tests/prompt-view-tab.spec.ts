@@ -1,8 +1,15 @@
 import type { Context } from '@deepseek-ai/cordis'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({ Button: () => null, IconRefreshOutlineRegular: () => null }))
 import { installPromptView } from '../src/client/prompt-viewer.tsx'
+
+const frames = new Set<() => void>()
+beforeEach(() => {
+  vi.stubGlobal('requestAnimationFrame', (fn: () => void) => { frames.add(fn); return fn })
+  vi.stubGlobal('cancelAnimationFrame', (fn: () => void) => frames.delete(fn))
+})
+afterEach(() => { frames.clear(); vi.unstubAllGlobals() })
 
 function source<T>(initial: T) {
   let value = initial
@@ -10,7 +17,7 @@ function source<T>(initial: T) {
   return {
     getSnapshot: () => value,
     subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener) } },
-    set(next: T) { value = next; for (const listener of listeners) listener() },
+    set(next: T) { value = next; for (const listener of listeners) listener(); for (const fn of frames) { frames.delete(fn); fn() } },
     listeners,
   }
 }

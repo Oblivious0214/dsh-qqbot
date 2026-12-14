@@ -86,13 +86,24 @@ export function apply(ctx: Context) {
     }
   }
 
+  // 可见性只缓存布尔值。配置写入完成后统一刷新，真正执行前仍复核凭据。
+  let visible = false
+  let revisionCheck = 0
+  async function updateVisibility() {
+    const check = ++revisionCheck
+    const enabled = await runtime.available(new AbortController().signal)
+    if (disposed || check !== revisionCheck) return
+    visible = enabled
+    refreshImageTools(ctx.qqbot.content)
+  }
   const runtime: ImageRuntime = {
+    visible: () => visible && configured(settings),
     withSettingsWrite: async work => {
       if (configuring) throw new ImageInputError('画图设置正在保存，请稍后再试')
       configuring = true
-      try { return await work() } finally { configuring = false }
+      try { return await work() } finally { configuring = false; await updateVisibility() }
     },
-    reloadSettings: () => { settings = load(); refreshImageTools(ctx.qqbot.content) },
+    reloadSettings: () => { settings = load() },
     prompts: () => promptsFor(settings),
     available: async signal => {
       const snapshot = settings
@@ -185,7 +196,6 @@ export function apply(ctx: Context) {
       else prompts[key] = checked
       if (prompts[key] !== settings.prompts[key]) {
         persist({ ...settings, prompts })
-        if (key === 'toolDescription' || key === 'toolParamDescription') refreshImageTools(ctx.qqbot.content)
       }
       return await settingsView()
     }
@@ -291,7 +301,7 @@ export function apply(ctx: Context) {
     }
     persist(next)
     return await settingsView()
-    } finally { configuring=false }
+    } finally { configuring=false; await updateVisibility() }
   }
 
   function appearanceRoute(roleId?: string): ImageModelRoute {
@@ -303,7 +313,7 @@ export function apply(ctx: Context) {
     let other: ImageModelRoute | undefined
     for (const agent of ctx.agents.list()) {
       if (disposed || ctx.agents.get(agent.id) !== agent) continue
-      const selection = agent.model?.current() ?? agent.session.requestHeader()?.config
+      const selection = (agent as { model?: { current(): ImageModelRoute | undefined } }).model?.current() ?? agent.session.requestHeader()?.config
       if (!available(selection)) continue
       const route = { provider: selection.provider, model: selection.model }
       if (presetForAgent(ctx.agentPresets, agent) === 'qqbot') {
@@ -362,6 +372,7 @@ export function apply(ctx: Context) {
   ctx.effect(() => async () => {
     disposed = true
     imageRuntimes.delete(ctx.qqbot.content)
+    refreshImageTools(ctx.qqbot.content)
     await Promise.all([jobs.dispose(), ...retired])
   }, 'qqbot: image workers')
   ctx.effect(() => ctx.qqbot.maintenance.register({
@@ -371,7 +382,7 @@ export function apply(ctx: Context) {
       void draining.finally(() => { retired.delete(draining) })
     },
     aborted: () => { if (!disposed) jobs = new ImageJobs(dir, ctx.attachments, { warn }) },
-    reload: () => { settings = load(); refreshImageTools(ctx.qqbot.content); jobs = new ImageJobs(dir, ctx.attachments, { warn }) },
+    reload: () => { settings = load(); visible = false; refreshImageTools(ctx.qqbot.content); jobs = new ImageJobs(dir, ctx.attachments, { warn }) },
   }), 'qqbot: image cleanup')
   ctx.on('agent/created', ({ agent }) => { void resumeAgent(agent).catch(warn) })
   ctx.on('agent-preset/selected', id => {
@@ -479,4 +490,5 @@ export function apply(ctx: Context) {
       }
     }),
   }), 'qqbot: image jobs')
+  return updateVisibility()
 }

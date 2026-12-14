@@ -26,7 +26,7 @@ function Slider({ label, labels, values, min, max, cuts, disabled = false, forma
   readonly format?: (value: number) => string; readonly onChange: (index: number, value: number) => void
 }) {
   const [preview, setPreview] = useState(values)
-  const pending = useRef<{ index: number; value: number }>()
+  const pending = useRef<({ index: number; value: number }) | undefined>(undefined)
   useEffect(() => { if (!pending.current) setPreview(values) }, [values.join(',')])
   const commit = () => {
     const next = pending.current

@@ -35,9 +35,19 @@ export interface CommitResult {
     snapshot: Snapshot;
     error?: string;
 }
+/** 上一轮结算所用的 Native 调用。仅在本次读出时生成，不持久化，也不写入提示词。 */
+export interface SettledCall {
+    readonly field: string;
+    readonly callId: string;
+    readonly assistantId: string;
+    readonly resultId: string;
+}
 export interface TurnHandle {
     readonly token: string;
     readonly snapshot: Snapshot;
     readonly projection: ModelProjection;
     readonly source: SourceHandle;
+    readonly settled?: readonly SettledCall[];
+    /** 上一轮工具曾提出其他值，但最后仍停在原值。下一轮只澄清这些可见字段。 */
+    readonly corrections?: readonly string[];
 }

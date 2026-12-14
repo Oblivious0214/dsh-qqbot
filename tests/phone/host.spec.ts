@@ -10,6 +10,18 @@ import { createGateway } from '../../src/phone/gateway.ts'
 const cleanup: (() => Promise<unknown>)[] = []
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close() })
 describe('手机入口与原生认证 API', () => {
+  it('RC1 只接受当前回环 WebServer 的签名入口，拒绝越界链接和缺失的认证提供方', async () => {
+    const webServer = { getOrigin: () => 'http://127.0.0.1:1' }
+    for (const url of ['', 'https://example.invalid/?token=secret', 'http://127.0.0.1:1/connect?token=secret']) {
+      const ctx = { connection: {}, webServer, emit(server: unknown, event: string, _base: string, entries: unknown[]) {
+        expect(server).toBe(webServer)
+        expect(event).toBe('webserver/entry-url')
+        if (url) entries.push({ label: 'dsh web', open: true, url })
+      } }
+      await expect(phone.localLogin(ctx as never)).rejects.toThrow('DSH 本机认证失败')
+    }
+  })
+
   it('真实宿主连接服务完成认证转发，保留 owner 接口权限并隔离入口管理', async () => {
     const root = new Context(); cleanup.push(() => root.fiber.dispose())
     let record: unknown
@@ -38,11 +50,7 @@ describe('手机入口与原生认证 API', () => {
     expect(marked.status).toBe(403)
     const invalid = await fetch(new URL(PHONE_PATH, origin), { method: 'POST', headers: { cookie: ownerCookie, 'content-type': 'application/json' }, body: '{"action":"save"}' })
     expect(invalid.status).toBe(400)
-    const gateway = await createGateway({ host: '127.0.0.1', port: 0, upstream: origin, accessCode: 'phone-integration-test', authenticate: async () => {
-      const auth = await fetch(root.connection.authenticatedUrl(origin), { redirect: 'manual' }); await auth.body?.cancel()
-      if (auth.status !== 303) throw new Error('exchange failed')
-      return auth.headers.get('set-cookie')!.split(';')[0]!
-    } }); cleanup.push(() => gateway.close())
+    const gateway = await createGateway({ host: '127.0.0.1', port: 0, upstream: origin, accessCode: 'phone-integration-test', authenticate: () => phone.localLogin(root) }); cleanup.push(() => gateway.close())
     const login = await fetch(new URL(PHONE_LOGIN, gateway.url), { redirect: 'manual', method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: 'code=phone-integration-test' })
     const cookie = login.headers.get('set-cookie')!.split(';')[0]!
     expect((await fetch(gateway.url, { headers: { cookie } })).status).toBe(200)

@@ -16,7 +16,7 @@
 
 import { createElement, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore, type ComponentType } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
-import type { ChatNodeViewProps, PresentationInjected } from '@deepseek-ai/dsh-client-ui-chat/client'
+import type { ChatNodeViewProps } from '@deepseek-ai/dsh-client-ui-chat/client'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type { FactoryComponentPropsOf, InjectFace, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { Interruptions, chatActivity, submissionActivity } from '../vendor/dialogue-timing/interruptions.js'
@@ -47,7 +47,7 @@ export interface SegmentVoice {
   readonly player: VoicePlayer
 }
 
-type ViewProps = ChatNodeViewProps<'assistant-step'> & InjectFace<PresentationInjected>
+type ViewProps = ChatNodeViewProps<'assistant-step'> & InjectFace<object>
 type NativeProps = ViewProps & Pick<PropsRenderSlots<'conversation.chat.reasoning.body' | 'conversation.chat.message.images'>, 'renderSlot'>
 
 /** 判断会话是不是 qqbot 预设；subscribe 在会话列表变化时通知。 */
@@ -290,7 +290,8 @@ export function installSegments(ctx: Context, filter: QqbotSessionFilter, ui: Ui
       original = candidate
       if (candidate === undefined || candidate.store !== undefined || candidate.inject === undefined) return
       const Native = candidate.component as ComponentType<NativeProps>
-      const inject = candidate.inject as unknown as () => PresentationInjected
+      // 两代渲染器的注入字段不同。沿用原注入工厂，包装层只读公共节点属性。
+      const inject = candidate.inject as () => object
       remove = ctx.slots.register({
         name: 'conversation.chat.node', key: 'assistant-step', priority: -30, locale: 'chat', inject, registrant: 'dsh-qqbot',
       }, createView(model, filter, ui, voice, Native, quick, images))

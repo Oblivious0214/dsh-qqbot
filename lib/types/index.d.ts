@@ -29,6 +29,7 @@ declare module '@deepseek-ai/cordis' {
  * 是 cordis Service，所以方法里的 `this.ctx` 是调用方的 Context，登记时能记下来源插件。
  */
 export declare class QqbotService extends Service implements QqbotRegistry {
+    readonly rc1: boolean;
     backgroundReplies: BackgroundReplies | undefined;
     openAutoReply(session: string, hooks: BackgroundReplyHooks): BackgroundReplyHandle;
     readonly memes: MemeSource;

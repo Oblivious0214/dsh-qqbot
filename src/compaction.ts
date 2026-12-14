@@ -84,14 +84,14 @@ export interface SummaryLlm {
 
 /** 摘要调用只读 agent 的这几项。 */
 export type SummaryAgent = Pick<Agent, 'options'> & {
-  readonly session: Pick<Agent['session'], 'id' | 'requestHeader' | 'toolHistory'>
+  readonly session: Pick<Agent['session'], 'id' | 'requestHeader' | 'toolHistory'> & Partial<Pick<Agent['session'], 'snapshotEvents'>>
 }
 
 type Target = Pick<LlmCallConfig, 'provider' | 'model'>
 
 /**
  * 用中文聊天模板生成摘要。目标模型、上限、按模型覆盖的取法和 compaction-basic 相同：
- * 配置的摘要模型 → 最近一次请求的模型 → AgentOptions。
+ * 配置的摘要模型 → 最近一次回答的模型 → 请求头 → AgentOptions。
  */
 export async function summarizeChat(
   llm: SummaryLlm,
@@ -105,9 +105,13 @@ export async function summarizeChat(
     ? { provider: latest.provider, model: latest.model }
     : undefined
   const agentTarget = nonEmptyTarget(agent.options.provider, agent.options.model)
-  const policy = policyFor(config, latestTarget ?? agentTarget)
+  // 新模型首轮可能溢出，与 RC1 原生后端一样优先使用已接受历史的路由。
+  const answered = agent.session.snapshotEvents?.().findLast(event => event.type === 'assistant/message')
+  const source = answered?.data.message.source
+  const conversation = nonEmptyTarget(source?.provider, source?.model) ?? latestTarget ?? agentTarget
+  const policy = policyFor(config, conversation)
   const configured = nonEmptyTarget(policy.summarizationProvider, policy.summarizationModel)
-  const target = configured ?? latest ?? agentTarget
+  const target = configured ?? conversation
   if (target === undefined) {
     throw new Error(
       'no provider/model available for summarization: set both BasicCompactionConfig summarization fields, route one request, or set both AgentOptions fields',
@@ -172,8 +176,14 @@ function nonEmptyTarget(provider: string | undefined, model: string | undefined)
 function finishError(finish: FinishReason): Error | undefined {
   switch (finish.kind) {
     case 'error':
-    case 'aborted':
-      return new LlmError(finish.failure.message, finish.failure.code, finish.failure)
+    case 'aborted': {
+      const failure = finish.failure
+      const factory = LlmError as { fromFailure?(value: typeof failure): Error }
+      if (factory.fromFailure) return factory.fromFailure(failure)
+      // 旧版构造器接收任意提供方错误码。
+      const LegacyError = LlmError as new (message: string, code: string, facts: typeof failure) => Error
+      return new LegacyError(failure.message, failure.code, failure)
+    }
     case 'max-tokens': {
       const error = new Error('summarization truncated at the token cap (incomplete checkpoint)') as Error & { code?: string }
       error.code = 'MAX_TOKENS'

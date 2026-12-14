@@ -23,6 +23,8 @@ export async function requestUi(action?: UiAction, session?: string, signal?: Ab
 export class UiState {
   private view: UiView = { settings: DEFAULT_UI_SETTINGS, avatars: {} }
   private readonly roles = new Map<string, UiSessionView>()
+  private readonly dismissed = new Map<string, string>()
+  private readonly selection = new Map<string, number>()
   private readonly loading = new Set<string>()
   private readonly again = new Set<string>()
   /** 每个会话见过的最新一轮。出现更新的一轮时重读角色：上一轮之后可能用 /role 换过人。 */
@@ -68,12 +70,26 @@ export class UiState {
     return known
   }
 
+  contextNotice(session: string): UiSessionView['contextNotice'] {
+    const notice = this.roles.get(session)?.contextNotice
+    return notice?.id === this.dismissed.get(session) ? undefined : notice
+  }
+
+  dismissNotice(session: string): void {
+    const notice = this.contextNotice(session)
+    if (!notice) return
+    this.dismissed.set(session, notice.id)
+    this.changed()
+  }
+
   /** 设置会话的角色，下一轮组装时生效。失败时抛出，界面自己提示。 */
   async setRole(session: string, role: string | null): Promise<void> {
     const generation = this.generation
     const version = this.version
     const view = await requestUi({ action: 'session.role', session, role }, session)
     if (this.disposed || generation !== this.generation) return
+    // 打开菜单时发出的旧读取不能覆盖已成功的选择和提醒。
+    this.selection.set(session, (this.selection.get(session) ?? 0) + 1)
     this.roles.set(session, view.session ?? { role: null, roster: [], turns: [] })
     if (version === this.version) this.adopt(view)
     else this.changed()
@@ -97,10 +113,11 @@ export class UiState {
       return
     }
     this.loading.add(session)
+    const selection = this.selection.get(session)
     const generation = this.generation
     const version = this.version
     requestUi(undefined, session).then((view) => {
-      if (this.disposed || generation !== this.generation) return
+      if (this.disposed || generation !== this.generation || selection !== this.selection.get(session)) return
       this.roles.set(session, view.session ?? { role: null, roster: [], turns: [] })
       if (version === this.version) this.adopt(view)
       else this.changed()
@@ -142,6 +159,8 @@ export class UiState {
     this.listeners.clear()
     this.roles.clear()
     this.turns.clear()
+    this.dismissed.clear()
+    this.selection.clear()
     this.again.clear()
   }
 }

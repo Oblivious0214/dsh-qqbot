@@ -4,7 +4,9 @@
 
 ## 开发位置与依赖
 
-本机源码在 `E:/ServeU/AIChat/qqbot/`，在此执行全部 pnpm 命令。宿主最低版本为 0.2.1，支持 0.2.2-rc.5。宿主优先检查 engines.dsh，并在 semver 判断中包含预发布版本。两个 DSH peer 保留 0.3.0 上界，并显式接受 0.2.2 预发布版本，以兼容默认 semver 判断。使用 Node.js 24 和 pnpm 10；本机开发宿主环境已准备好，位于 `.dev/dsh/`，package.json 与 lockfile 的 `link:./.dev/dsh/...` 指向这里，不需要重装 profile 或启动宿主。
+本机源码在 `E:/ServeU/AIChat/qqbot/`，在此执行全部 pnpm 命令。0.61.0-rc.3 沿用 rc.2 的兼容声明。0.2.2-rc.5 和 0.3.0-rc.1 的 Native 与 PTC 共用一份候选 TGZ。engines.dsh 与两个 DSH peer 显式接受 0.2.2 预发布版本和指定 RC1。RC1 需 Node 24.22.3 或符合官方要求的更新版本。使用 Node.js 24 和 pnpm 10。本机开发宿主环境已准备好，位于 `.dev/dsh/`，package.json 与 lockfile 的 `link:./.dev/dsh/...` 指向这里，不需要重装 profile 或启动宿主。
+
+系统段顺序集中在 `src/order.ts`，两版共用 `assembleParts`。RC1 通过 `src/prompt-sections.ts` 过滤当前预设的组装结果并明确撤销旧段。旧宿主保留完整的 `qqbot:prompt`。`src/runtime-context.ts` 只在消息实际进入模型历史后确认增量，用 `deriveMessages()` 核对可见性。查看器展示当前完整正文和上次冻结状态，不据此计算服务端缓存命中。验证口径及压缩时序见[本次开发记录](提示词增量与旧会话提醒-20261214.md)。
 
 ```powershell
 cd E:\ServeU\AIChat\qqbot
@@ -13,7 +15,9 @@ pnpm test
 pnpm run build
 ```
 
-清理旧 lib 前先确认绝对路径并备份；安装包统一放 `output/`。当前安装来源原包为 `output/dsh-qqbot-0.43.1.tgz`，它与源码版本分别管理，目录整理不会自动安装新构建。新包使用新版本号，不覆盖旧原包。
+跨宿主检查请另外建立独立目录，按目标版本精确安装 @deepseek-ai/dsh、对应 React 和类型，复制 src 与三份 tsconfig 后分别检查后端与前端。用独立 DSH_HOME、profile、回环随机端口和模拟服务安装构建出的同一份 TGZ。验证时不要复用桌面 profile。详见[候选版说明](release-0.61.0-rc.3.md)。
+
+清理旧 lib 前先确认绝对路径并备份，安装包统一放 `output/`。目录整理时保留的原包为 `output/dsh-qqbot-0.43.1.tgz`。桌面安装来源以目标 profile 的清单为准，构建不会自动安装。新包使用新版本号，不覆盖旧原包。
 
 角色动态兼容测试的 rc.5 原始 JS 快照在 `tests/fixtures/host-rc5/`，许可证随夹具保留。其余测试和依赖均从本仓库内定位，不再读取旧的根 work、qqbot/src 或 reference。
 

@@ -5,6 +5,7 @@ import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { AssembleContext } from '@deepseek-ai/dsh-system-prompt'
 import type {} from './index.ts'
 import { presetForAgent } from './agent-preset.ts'
+import { registerScoped, ptcTool, memeProvider } from './tool-compat.ts'
 import { MEME_TOOL } from './format.ts'
 import { isRecord } from './json-record.ts'
 import { memeMarker, searchMemes } from './meme-scope.ts'
@@ -20,8 +21,7 @@ export const MEME_PARAMETERS = {
 }
 /** rc.5 的 complete section 会移除 PTC SDK，补回本工具自己的声明。 */
 export function toolDeclaration(ctx: Context, input: AssembleContext): string {
-  const tools = ctx.get('tools') as (Context['tools'] & { modeFor?(scope: unknown): string }) | undefined
-  if (!input.agent || tools?.modeFor?.(input.scope) !== 'ptc' || !tools.get(MEME_TOOL, input.agent)) return ''
+  if (!ptcTool(ctx, input, MEME_TOOL)) return ''
   return `tools.${MEME_TOOL}\n${JSON.stringify({ name: MEME_TOOL, description: MEME_DESCRIPTION, parameters: MEME_PARAMETERS })}`
 }
 export function scopedMemeTool(ctx: Context, agent: Agent): ToolDefinition {
@@ -30,7 +30,7 @@ export function scopedMemeTool(ctx: Context, agent: Agent): ToolDefinition {
     output: { schema: { type: 'object' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
     async execute(args, exec) {
       ctx.qqbot.maintenance.assertAvailable()
-      if (exec.agent !== agent || !ctx.tools.get(MEME_TOOL) || exec.signal.aborted) throw new Error('表情工具当前不可用')
+      if (exec.agent !== agent || !memeProvider(ctx) || exec.signal.aborted) throw new Error('表情工具当前不可用')
       const data = ctx.qqbot.content
       data.roles.reload()
       const selected = () => { const role = data.roleFor({ id: agent.id }); return { id: role?.id, packs: role?.memePacks ?? [] } }
@@ -38,7 +38,7 @@ export function scopedMemeTool(ctx: Context, agent: Agent): ToolDefinition {
       const result = await ctx.qqbot.memes.read(before.packs, AbortSignal.any([exec.signal, AbortSignal.timeout(15_000)]))
       data.roles.reload()
       ctx.qqbot.maintenance.assertAvailable()
-      if (exec.signal.aborted || !ctx.tools.get(MEME_TOOL) || JSON.stringify(selected()) !== JSON.stringify(before)) throw new Error('角色表情设置已变化，请重新选图')
+      if (exec.signal.aborted || !memeProvider(ctx) || JSON.stringify(selected()) !== JSON.stringify(before)) throw new Error('角色表情设置已变化，请重新选图')
       const input = isRecord(args) ? args : {}
       const hits = searchMemes(result.memes, typeof input['tag'] === 'string' ? input['tag'] : '', typeof input['query'] === 'string' ? input['query'] : '', typeof input['limit'] === 'number' ? input['limit'] : 3)
       return { hits: hits.map(row => ({ caption: row.caption, tag: row.tag, marker: memeMarker(row) })),
@@ -57,9 +57,9 @@ export function apply(ctx: Context): void {
     if (syncing) return
     syncing = true
     try {
-      const available = !!ctx.tools.get(MEME_TOOL)
+      const available = memeProvider(ctx)
       for (const [agent, dispose] of agents) {
-        if (available && !dispose) agents.set(agent, agent.ctx.tools.register(scopedMemeTool(ctx, agent)))
+        if (available && !dispose) agents.set(agent, registerScoped(agent, scopedMemeTool(ctx, agent)))
         if (!available && dispose) { agents.set(agent, undefined); dispose() }
       }
     } finally { syncing = false }

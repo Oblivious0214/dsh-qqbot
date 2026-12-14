@@ -2,7 +2,8 @@
  * qqbot 会话的角色菜单：开聊前和对话空闲时可切换，下一轮生效。
  */
 
-import { useEffect, useState, useSyncExternalStore } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { createPortal } from 'react-dom'
 import { IconChevronDownOutlineRegular, IconUserOutlineRegular, Menu, type MenuEntry } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { InjectFace, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
@@ -38,6 +39,23 @@ export const ROLE_CHIP_CSS = `
 .${ROLE_CHIP_CLASS} .qr-trigger > svg { flex: none; }
 .${ROLE_CHIP_CLASS} .qr-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .${ROLE_CHIP_CLASS}-item { display: flex; flex-direction: column; min-width: 0; max-width: 280px; }
+.${ROLE_CHIP_CLASS}-notice {
+  position: fixed; z-index: 1600; right: 16px; top: max(52px, env(safe-area-inset-top));
+  width: min(336px, calc(100vw - 32px)); box-sizing: border-box; padding: 14px 16px;
+  background: var(--dsw-alias-bg-layer-3, Canvas); color: var(--dsw-alias-label-primary, CanvasText);
+  border: 1px solid var(--dsw-alias-border-l4, #8885); border-radius: 14px; box-shadow: 0 6px 28px #0002;
+  font-size: 14px; line-height: 1.55; white-space: normal; pointer-events: none;
+}
+body:has(.dsh-qqbot-library .ql-close) .${ROLE_CHIP_CLASS}-notice {
+  top: max(12px, env(safe-area-inset-top)); right: 50%; transform: translateX(50%);
+  width: min(360px, calc(100vw - 112px));
+}
+.${ROLE_CHIP_CLASS}-notice strong { display: block; padding-right: 56px; margin-bottom: 4px; }
+.${ROLE_CHIP_CLASS}-notice button {
+  position: absolute; top: 5px; right: 6px; padding: 8px; cursor: pointer; color: inherit; pointer-events: auto;
+  background: transparent; border: none; border-radius: 7px; font: inherit; font-size: 13px;
+}
+.${ROLE_CHIP_CLASS}-notice button:hover { background: var(--dsw-alias-interactive-bg-hover); }
 `
 
 const NONE_ID = '\u0000none'
@@ -46,6 +64,7 @@ const MANAGE_ID = '\u0000manage'
 export interface RoleChipInjected {
   readonly ui: UiState
   readonly openEditor: OpenEditor
+  readonly currentSession: { subscribe(listener: () => void): () => void; getSnapshot(): string | undefined }
 }
 
 type HeroProps = PropsRuntime<'conversation.hero.options'> & InjectFace<RoleChipInjected>
@@ -69,7 +88,17 @@ function SessionRoleChip(props: (HeroProps | InputProps) & { place: 'hero' | 'in
   const blocked = props.useSession(value => value.running || value.removed || value.openState !== 'open' || value.pendingSubmissions.length > 0)
   const inbox = props.useProjection('inbox')
   const queued = (inbox?.['next-turn'].length ?? 0) > 0 || (inbox?.['next-step'].length ?? 0) > 0
-  return <RoleChip sessionId={props.sessionId} ui={props.ui} openEditor={props.openEditor} place={props.place} blocked={blocked || queued} />
+  const roleCommand = props.useInput(value => value.claim?.name === 'role' || /^\/role(?:\s|$)/.test(value.draft))
+  const wasRoleCommand = useRef(false)
+  useEffect(() => {
+    if (wasRoleCommand.current && !roleCommand) props.ui.refreshRole(props.sessionId)
+    wasRoleCommand.current = roleCommand
+  }, [props.ui, props.sessionId, roleCommand])
+  useEffect(() => {
+    if (blocked || queued) props.ui.dismissNotice(props.sessionId)
+  }, [props.ui, props.sessionId, blocked, queued])
+  return <RoleChip sessionId={props.sessionId} ui={props.ui} openEditor={props.openEditor} currentSession={props.currentSession}
+    place={props.place} blocked={blocked || queued} />
 }
 
 /** 不是 qqbot 会话时为 undefined。 */
@@ -82,8 +111,9 @@ function useSessionState({ sessionId, useSessions }: HeroProps | InputProps): 'b
   })
 }
 
-function RoleChip({ sessionId, ui, openEditor, place, blocked }: { readonly sessionId: string; place: 'hero' | 'input'; blocked: boolean } & RoleChipInjected) {
+function RoleChip({ sessionId, ui, openEditor, currentSession, place, blocked }: { readonly sessionId: string; place: 'hero' | 'input'; blocked: boolean } & RoleChipInjected) {
   useSyncExternalStore(ui.subscribe, ui.getVersion)
+  const active = useSyncExternalStore(currentSession.subscribe, currentSession.getSnapshot)
   const view = ui.session(sessionId)
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -94,6 +124,7 @@ function RoleChip({ sessionId, ui, openEditor, place, blocked }: { readonly sess
   useEffect(() => { if (blocked) setOpen(false) }, [blocked])
 
   const current = view?.role ?? null
+  const notice = place === 'input' && !blocked && active === sessionId ? ui.contextNotice(sessionId) : undefined
   const label = view === undefined ? '角色' : current === null ? '不用角色' : current.name
   const items: MenuEntry[] = [
     { id: NONE_ID, label: <span className={`${ROLE_CHIP_CLASS}-item`}><span>不用角色</span></span> },
@@ -126,6 +157,11 @@ function RoleChip({ sessionId, ui, openEditor, place, blocked }: { readonly sess
   }
 
   return <span className={ROLE_CHIP_CLASS} data-place={place}>
+    {notice && createPortal(<aside className={`${ROLE_CHIP_CLASS}-notice`} role="status" aria-live="polite">
+      <strong>{notice.kind === 'persona' ? '已切换到较长的人设' : '角色记忆已大幅更新'}</strong>
+      继续这段对话可能会增加提示词用量。建议新建对话，也可以留在这里继续聊。
+      <button type="button" onClick={() => ui.dismissNotice(sessionId)}>知道了</button>
+    </aside>, document.body)}
     <Menu open={open && !blocked} onClose={() => { setOpen(false) }} items={items} selectedId={current?.id ?? NONE_ID}
       onSelect={pick} align="start" side="bottom" portal
       anchor={<button type="button" className="qr-trigger" aria-haspopup="menu" aria-expanded={open} title="这个会话用的角色"

@@ -49,6 +49,27 @@ export function createDefaultContent(): QqbotContent {
 
 /** 角色库、会话绑定、破限预设、角色记忆合起来的内容来源。 */
 export class QqbotData implements QqbotContent {
+  /** 仅在用户主动换人或把记忆应用到已有快照后通知界面。 */
+  private readonly changes = new Set<(id: string, kind: 'persona' | 'memory', previous: string) => void>()
+
+  onContextChange(listener: (id: string, kind: 'persona' | 'memory', previous: string) => void): () => void {
+    this.changes.add(listener)
+    return () => { this.changes.delete(listener) }
+  }
+
+  private changed(id: string, kind: 'persona' | 'memory', previous: string): void {
+    for (const notify of this.changes) {
+      try { notify(id, kind, previous) }
+      catch (error) { this.warn(`qqbot: 上下文提醒未送达：${String(error)}`) }
+    }
+  }
+
+  selectRole(id: string, role: RoleChoice): void {
+    const before = this.roleFor({ id })
+    this.bindings.set(id, role)
+    if (before?.id !== this.roleIdFor({ id })) this.changed(id, 'persona', before?.persona ?? '')
+  }
+
   constructor(
     readonly roles: RoleLibrary,
     readonly bindings: SessionBindings,
@@ -138,7 +159,13 @@ export class QqbotData implements QqbotContent {
 
   /** 用户手动改了记忆：所有当前用这个角色、快照落后的会话都换上新版。 */
   applyMemoryToRole(roleId: string): void {
-    for (const sessionId of this.bindings.sessionIds()) this.applyMemory(sessionId, roleId)
+    for (const sessionId of this.bindings.sessionIds()) {
+      const previous = this.bindings.memorySnapshot(sessionId, roleId)
+      this.applyMemory(sessionId, roleId)
+      if (previous !== undefined && previous !== this.bindings.memorySnapshot(sessionId, roleId)) {
+        this.changed(sessionId, 'memory', previous)
+      }
+    }
   }
 
   recordTurn(session: QqbotSession, turn: number): void {

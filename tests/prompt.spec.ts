@@ -7,6 +7,9 @@ import { assembleParts } from '../src/prompt.ts'
 import { memeRule, SEGMENT_RULE, VOICE_RULE } from '../src/format.ts'
 import { SECTION_NAME } from '../src/order.ts'
 import { QqbotRegistryStore } from '../src/registry.ts'
+import { RuntimeContext } from '../src/runtime-context.ts'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { DEFAULT_VOICE_SETTINGS } from '../src/voice-types.ts'
 import { DEFAULT_JAILBREAK } from '../src/presets.ts'
 
@@ -39,11 +42,12 @@ function render(map: Map<string, Entry>, input: AssembleInput = {}) {
 }
 
 /** host 层 qqbot + 预设内提示词插件；viewer 依赖的服务不提供，它不会加载。 */
-async function setup() {
+async function setup(rc1 = false) {
   const root = new Context()
   onTestFinished(() => root.fiber.dispose())
   await root.plugin(FakeSystemPrompt)
   await root.plugin(host)
+  Object.defineProperty(root.qqbot, 'rc1', { value: rc1 })
   const promptFiber = await root.plugin(prompt)
   const systemPrompt = root.get('systemPrompt') as unknown as FakeSystemPrompt
   return {
@@ -93,6 +97,68 @@ describe('registry', () => {
 })
 
 describe('prompt plugin', () => {
+  it('RC1 只准入 QQ 自己的有序段，撤销历史中已移除的扩展并保留宿主上下文', async () => {
+    const fake = await setup(true)
+    const { root, qqbot, systemPrompt } = fake
+    const remove = qqbot.extension({ name: 'sample', text: '原样 {{key}}' })
+    const history: unknown[] = []
+    const input = { agent: { id: 'split', session: { deriveMessages: () => history } } }
+    const render = (complete = false) => {
+      const foreign = { name: 'foreign', order: 1, text: 'outside', complete }
+      const data = { sections: [foreign], contexts: [{ name: 'cwd', text: 'x' }] }
+      return (root as any).waterfall('system-prompt/assemble', data, input, async () => ({
+        ...data, sections: [foreign, { ...foreign, name: SECTION_NAME.JB_HEAD }],
+      }))
+    }
+    const stop = (root as any).on('system-prompt/assemble', async (_: unknown, _input: unknown, next: () => Promise<any>) => {
+      const out = await next()
+      return { ...out, sections: [...out.sections, { name: 'late-plugin', text: 'outside' }] }
+    }, { prepend: true })
+    ;(root as any).emit('session/event', input.agent.session, { type: 'turn/start' })
+    const first = await render()
+    const expected = assembleParts(qqbot.content, qqbot.store, input.agent)
+    expect(first.contexts).toEqual([{ name: 'cwd', text: 'x' }])
+    expect(first.sections).toEqual(expected.map(({ name, order, text }) =>
+      expect.objectContaining({ name, order, text, interpolate: false })))
+    history.push({ role: 'system', source: { sections: [{ name: 'qqbot:ext:sample', state: 'active', contentIndex: 0, order: 500 }] },
+      content: [{ type: 'text', text: '原样 {{key}}' }] })
+    remove()
+    expect((await render()).sections.at(-1)).toMatchObject({ name: 'qqbot:ext:sample', retire: true, text: expect.stringContaining('失效') })
+    history.push({ role: 'system', source: { sections: [{ name: 'qqbot:ext:sample', state: 'retired' }] }, content: [] })
+    expect((await render()).sections).toHaveLength(expected.length - 1)
+    await expect(render(true)).rejects.toThrow('完整系统提示词冲突')
+    stop()
+    await fake.disposePrompt()
+    expect(systemPrompt.sections.size).toBe(0)
+  })
+
+  it('运行时按实际准入更新，状态变化不重发动作目录，历史丢失时重新给出完整状态', () => {
+    const store = new QqbotRegistryStore()
+    let status = 'ready'
+    store.runtime('device', () => status)
+    const revoke = store.runtime('device-actions', '可选动作：\n列表')
+    store.runtime('voice', 'off')
+    const history: UserMessage[] = []
+    const state = new RuntimeContext({ id: 's', session: { deriveMessages: () => history } } as unknown as Agent, store)
+    const admit = (msg: UserMessage) => { history.push(msg); state.observe(msg) }
+    const full = state.runtime()
+    expect(full).toBe('device: ready\n可选动作：\n列表\nvoice: off')
+    admit({ role: 'user', content: [{ type: 'text', text: full }],
+      source: { kind: 'runtime-context', sections: [{ name: 'qqbot:runtime', text: full }] } } as UserMessage)
+    status = 'paused'
+    const first = state.propose([])!
+    const retry = state.propose([])!
+    expect(retry.content).toEqual(first.content)
+    expect(retry.content[0]).toEqual({ type: 'text', text: '<system-reminder>\ndevice: paused\n</system-reminder>' })
+    admit(retry)
+    expect(state.propose([])).toBeUndefined()
+    revoke()
+    expect(JSON.stringify(state.propose([])?.content)).toContain('目录已失效')
+    history.length = 0
+    expect(state.propose([])).toBeUndefined()
+    expect(state.runtime()).toBe('device: paused\nvoice: off')
+  })
+
   const text = (fake: Awaited<ReturnType<typeof setup>>, id?: string) =>
     fake.sections(id === undefined ? {} : { agent: { id } }).map(s => s.text).join('')
 

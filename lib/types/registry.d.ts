@@ -79,3 +79,5 @@ export declare class QqbotRegistryStore implements Omit<QqbotRegistry, 'role' | 
 }
 /** 按会话求值条目文本。 */
 export declare function resolveText(text: QqbotText, session: QqbotSession): string;
+/** 动作目录保留原有标题，与设备在线状态独立比较。 */
+export declare function runtimeLine(name: string, text: string): string;

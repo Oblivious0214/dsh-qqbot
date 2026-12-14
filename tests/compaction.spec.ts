@@ -72,6 +72,16 @@ describe('qqbot compaction', () => {
     expect(await target(policy, { provider: 'other', model: 'x' })).toMatchObject({ provider: 'other', maxTokens: 4096 })
   })
 
+  it('新路由尚未成功回答时继续用最近回复的模型整理历史', async () => {
+    const current = agent({ provider: 'new', model: 'overflow' })
+    const session = { ...current.session, snapshotEvents: () => [
+      { type: 'assistant/message', data: { message: { source: { provider: 'old', model: 'chat' } } } },
+      { type: 'step/end' },
+    ] as never }
+    const result = await summarizeChat(fakeLlm(textReply('摘要')), CONFIG, HISTORY, { ...current, session })
+    expect(result).toMatchObject({ provider: 'old', model: 'chat' })
+  })
+
   it('waits for the parallel memory consolidation before returning the summary, unless aborted', async () => {
     const order: string[] = []
     let finish!: () => void

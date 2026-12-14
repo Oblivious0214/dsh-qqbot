@@ -66,8 +66,10 @@ await source.commit(target, {
 
 唯一说明原文为：“依据当前状态和已生效设定回应。按字段更新规则，用 qqbot_update_state 提交本轮变化后的值；更新从下一轮生效。” Native使用工具description和固定JSON Schema；参数只有 `changes:[{name,value}]`，返回仅 `{accepted:true}`。没有更新工具时，可见context使用首句。
 
-rc.5 PTC的wire工具只有 `run_code`，complete会移除宿主 `tools:sdk`。因此实际登记了状态工具的qqbot Agent在唯一 `qqbot:prompt` 内，按 `SECTION_ORDER.DYNAMICS_TOOL=430` 呈现 `tools.qqbot_update_state`、上述description和完整固定Schema。顺序仅定义在 `src/order.ts`。Native不增加该片段；静态、停用、只读和无Agent诊断不提供更新能力。
+PTC 对模型公开的根工具为 `run_code`。QQ 仅在本步登记了状态工具时按 `SECTION_ORDER.DYNAMICS_TOOL` 呈现 `tools.qqbot_update_state`、上述说明和完整固定 Schema。RC1 使用独立系统段，0.2.2-rc.5 保留完整的 `qqbot:prompt`。顺序仅定义在 `src/order.ts`。Native 不重复声明。静态、停用、只读和无 Agent 诊断不提供更新能力。
 
-数值、可见规则和命中正文只进入 `qqbot:role-dynamics` context（1010，required、interpolate:false）。隐藏字段、未命中条目、本地诊断和内部版本身份不发给模型。首次加入PTC声明从430起改变稳定前缀，工具启停也改变声明；同一启用状态下的日常数值／阶段／owner编辑只改变末尾冻结context，保持稳定sections。in-history仍可能追加变化后的context；供应商实际缓存率未测。
+首次和失去历史依据时，`qqbot:role-dynamics` 提供完整的可见状态、规则和命中正文。之后逐字段核对上轮结算、当前快照、模型可见的工具参数及成功结果。只有它们一致时才复用对应值。PTC 子调用、手动修改和外部插件变更没有足够依据时，只补当前值。若接收后取消或改回原值，下一轮澄清一次。阶段切换追加新生效的正文，明确撤销已失效部分。隐藏字段、内部条件名、未命中条目和日志身份不发给模型。
+
+数值在本轮冻结，下一轮才生效。增量使用 `qqbot-context-update` 追加到历史末尾，不改写既有消息。工具权限和配置变化仍按当前步骤重新判定。手动压缩提交后，下一次组装使用新的记忆快照。上下文溢出重试沿用宿主已捕获的系统段，运行时状态立即重建，记忆在下一次组装时更新。供应商实际缓存率未测。
 
 0.40.0本地集成的验证记录在工作区 `work/role-dynamics-plan-20261102/step-08-result.md`，最终独立验收交第09步。测试执行真实rc.5提示词／工具实现及真实文件、node:http和headless组件；会话／query／模型／PTC runtime／身份Peer为模拟，故障为注入。范围不含运行中DSH、生产Cookie、真实模型自主发现／质量、手机真机、实体设备或断电验收。

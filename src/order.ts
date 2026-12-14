@@ -5,8 +5,7 @@
  */
 
 /**
- * 各段在 `qqbot:prompt` 内的拼接顺序。这些段落不单独注册成 DSH section：
- * 它们拼成一个 complete section，DSH 自带段落因此不会进入 qqbot 会话。
+ * RC1 按此顺序分别准入。旧宿主按同一顺序拼成 qqbot:prompt。
  */
 export const SECTION_ORDER = {
   JB_HEAD: 100,
@@ -22,7 +21,7 @@ export const SECTION_ORDER = {
   JB_TAIL: 900,
 } as const
 
-/** 唯一注册给 DSH 的 section 的 order。complete section 是唯一的段落，数值只影响诊断显示。 */
+/** 旧宿主 complete section 的诊断位置。 */
 export const PROMPT_ORDER = 0
 
 /** DSH 自带 context 在 100–210，qqbot:runtime 排在它们之后。 */

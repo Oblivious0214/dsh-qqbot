@@ -173,7 +173,11 @@ export async function apply(ctx: Context): Promise<void> {
   installPhoneLayout(ctx)
 
   // 新会话页和开始后的输入栏共用角色菜单，仅 qqbot 会话空闲时可切换。
-  const roleInjected = (): RoleChipInjected => ({ ui, openEditor })
+  const currentSession = {
+    subscribe: (listener: () => void) => ctx.uiSession.adapter.current.subscribe(listener),
+    getSnapshot: () => ctx.uiSession.adapter.current.getSnapshot().key ?? undefined,
+  }
+  const roleInjected = (): RoleChipInjected => ({ ui, openEditor, currentSession })
   ctx.slots.inject('conversation.hero.options', () => ctx.slots.register({
     name: 'conversation.hero.options',
     id: 'qqbot-role',

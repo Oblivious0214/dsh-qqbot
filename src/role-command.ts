@@ -6,7 +6,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
 import type { CommandResult } from '@deepseek-ai/dsh-commands'
-import { CommandDefinitionId } from '@deepseek-ai/dsh-commands/brand'
+import type { CommandDefinitionId } from '@deepseek-ai/dsh-commands'
 import { NO_ROLE } from './bindings.ts'
 import type { QqbotData } from './content.ts'
 import type {} from './index.ts'
@@ -64,7 +64,7 @@ export function runRole(data: QqbotData, session: QqbotSession, rawInput: string
   if (input === 'none' || input === 'off') {
     if (busy) return { kind: 'error', text: '请等当前回复和排队消息处理完后再切换角色。' }
     const before = data.roleFor(session)
-    data.bindings.set(session.id, NO_ROLE)
+    data.selectRole(session.id, NO_ROLE)
     const head = before === undefined ? '这个会话本来就没有角色。' : `已取消角色 ${label(before)}，下一条消息起不带角色。`
     return { kind: 'success', text: `${head}\n\n${overview(data, session)}` }
   }
@@ -85,7 +85,7 @@ export function runRole(data: QqbotData, session: QqbotSession, rawInput: string
   if (role === undefined) return unknown(input)
   if (busy) return { kind: 'error', text: '请等当前回复和排队消息处理完后再切换角色。' }
   const before = data.roleIdFor(session)
-  data.bindings.set(session.id, role.id)
+  data.selectRole(session.id, role.id)
   const head = before === role.id ? `这个会话已经是 ${label(role)}。` : `已切换到 ${label(role)}，下一条消息起生效。`
   return { kind: 'success', text: `${head}\n\n${overview(data, session)}` }
 }
@@ -93,7 +93,7 @@ export function runRole(data: QqbotData, session: QqbotSession, rawInput: string
 export function apply(ctx: Context): void {
   const data = ctx.qqbot.content
   ctx.effect(() => ctx.commands.register({
-    definitionId: CommandDefinitionId('dsh-qqbot/role'),
+    definitionId: 'dsh-qqbot/role' as CommandDefinitionId,
     name: 'role',
     description: '查看或切换角色、设置新会话默认角色',
     input: { hint: '[<角色名称>|list|none|default <角色名称>]' },

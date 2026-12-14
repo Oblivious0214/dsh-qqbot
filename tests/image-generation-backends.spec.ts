@@ -45,6 +45,43 @@ const signal = () => AbortSignal.timeout(3000)
 
 const connection = { baseUrl: 'http://localhost:8188', model: 'nai-diffusion-4-full', size: '1024x1024', proxy: '' }
 
+it('RC1 按 Agent 同步更新工具，Native 读取本步快照，PTC 只声明本地绑定', async () => {
+  let enabled = false
+  const content = {}
+  const tools = new Map<string, { name: string; execute: Function }>()
+  const agent = { ctx: { tools: { register(tool: { name: string; execute: Function }) {
+    tools.set(tool.name, tool)
+    return () => tools.delete(tool.name)
+  } } } }
+  const agents = { list: () => [agent] }
+  const agentPresets = { composedPreset: () => 'qqbot' }
+  const cleanup: (() => void)[] = []
+  const start = vi.fn()
+  imageRuntimes.set(content, {
+    prompts: () => ({} as ReturnType<ImageRuntime['prompts']>), visible: () => enabled, available: async () => enabled, start,
+  })
+  mountImageTool({
+    tools: {}, agents, agentPresets, qqbot: { content }, on: vi.fn(), effect: (run: () => () => void) => cleanup.push(run()),
+    get: (name: string) => name === 'agents' ? agents : agentPresets,
+  } as never)
+  const declaration = (declarations: unknown[]) => toolDeclaration({ agent, scope: agent, toolStep: { agent, declarations } } as never)
+  expect(tools.size).toBe(0)
+  enabled = true
+  refreshImageTools(content)
+  const tool = tools.get(IMAGE_TOOL)!
+  expect(declaration([tool])).toContain(IMAGE_TOOL)
+  expect(declaration([])).toBe('')
+  expect(declaration([{ name: 'run_code' }])).toContain(IMAGE_TOOL)
+  enabled = false
+  refreshImageTools(content)
+  expect(tools.size).toBe(0)
+  expect(declaration([{ name: 'run_code' }])).toBe('')
+  await expect(tool.execute({ prompt: '猫' }, { agent, signal: signal() })).rejects.toThrow()
+  expect(start).not.toHaveBeenCalled()
+  cleanup.reverse().forEach(stop => stop())
+  imageRuntimes.delete(content)
+})
+
 it('keeps the standard preset tool registry, prompt and turn tail free of image generation', () => {
   const register = vi.fn()
   const standard = { ctx: { tools: { register } }, session: {} }
@@ -239,7 +276,7 @@ it('captures the triggering request route once and dispatches one prepared rewri
   const agent = { ctx: { tools: { register } }, session: { requestHeader } }
   const agents = { list: () => [agent] }
   const agentPresets = { composedPreset: () => 'qqbot' }
-  imageRuntimes.set(content, { prompts: () => prompts, available: async () => true, start })
+  imageRuntimes.set(content, { prompts: () => prompts, visible: () => true, available: async () => true, start })
   mountImageTool({
     tools: { resolve: vi.fn() }, agents, agentPresets, qqbot: { content }, on: vi.fn(), effect: (run: () => () => void) => cleanup.push(run()),
     get: (name: string) => name === 'agents' ? agents : name === 'agentPresets' ? agentPresets : undefined,

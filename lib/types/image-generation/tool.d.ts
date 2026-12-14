@@ -35,6 +35,8 @@ type ImageStartResult = {
 export interface ImageRuntime {
     withSettingsWrite?<T>(work: () => Promise<T>): Promise<T>;
     reloadSettings?(): void;
+    /** 配置提交后计算，供同步捕获工具的宿主使用。 */
+    visible(): boolean;
     prompts(): PromptValues;
     available(signal: AbortSignal): Promise<boolean>;
     start(agent: Agent, prompt: string, signal: AbortSignal, route?: ImageModelRoute, taskSignal?: AbortSignal): Promise<ImageStartResult>;
@@ -42,6 +44,7 @@ export interface ImageRuntime {
 export declare const imageRuntimes: WeakMap<object, ImageRuntime>;
 export declare function refreshImageTools(content: object): void;
 export declare function toolDeclaration(input: AssembleContext): string;
+export declare function previewImageTool(content: object): string;
 export declare const inject: string[];
 export declare function apply(ctx: Context): void;
 export {};

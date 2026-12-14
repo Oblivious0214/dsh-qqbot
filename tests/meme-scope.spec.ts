@@ -6,6 +6,7 @@ import { findMeme, memeMarker, projectMemes, searchMemes, type ScopedMeme } from
 import { memeRoleAt } from '../src/meme-api.ts'
 import * as memeApi from '../src/meme-api.ts'
 import * as memeAgent from '../src/meme-agent.ts'
+import { memeProvider, registerScoped } from '../src/tool-compat.ts'
 import { scopedMemeTool } from '../src/meme-agent.ts'
 import { hostFixture, rc5Prompt } from './role-dynamics/host-fixture.ts'
 
@@ -100,6 +101,26 @@ describe('scoped final display', () => {
     expect(searchMemes([cat], '', 'missing')).toEqual([])
     expect(searchMemes([cat], 'happy', '微笑', 99)).toEqual([cat])
   })
+})
+
+it('only describes a live QQ binding for the captured PTC agent and an active meme provider', () => {
+  const entry = { options: { name: 'dsh-meme' }, fiber: {}, disabled: false }
+  const run = { name: 'run_code' }
+  const ctx = { get: (name: string) => name === 'tools' ? ctx.tools : { entries: () => [entry] }, tools: {
+    get: (name: string) => name === run.name ? run : undefined, register: () => () => {},
+  } } as unknown as Context
+  const agent = { ctx } as Parameters<typeof registerScoped>[0]
+  const step = { agent, toolStep: { agent, declarations: [run] } }
+  const declare = (input = step) => memeAgent.toolDeclaration(ctx, input as never)
+  expect(memeProvider(ctx)).toBe(true)
+  const dispose = registerScoped(agent, scopedMemeTool(ctx, agent))
+  expect(declare()).toContain('tools.send_meme')
+  expect(memeAgent.toolDeclaration(ctx, { agent, scope: agent })).toContain('tools.send_meme')
+  expect(declare({ ...step, agent: { ...agent } as typeof agent })).toBe('')
+  entry.disabled = true
+  expect(memeProvider(ctx)).toBe(false)
+  dispose()
+  expect(declare()).toBe('')
 })
 
 describe('actual rc.5 scoped tools and prompt assembly', () => {

@@ -59,6 +59,11 @@ export type UiRole = {
     readonly dynamics?: true;
 } | null;
 export interface UiSessionView {
+    /** 只带本次提醒的标识和原因，不传人设或记忆。 */
+    readonly contextNotice?: {
+        readonly id: string;
+        readonly kind: 'persona' | 'memory';
+    };
     /** 这个会话当前的角色，没有角色时为 null。 */
     readonly role: UiRole;
     /** 角色库里可以选的角色，供会话里的角色切换菜单。 */

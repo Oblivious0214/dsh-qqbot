@@ -17,13 +17,13 @@ export interface PromptViewPart {
     readonly start: number;
     readonly text: string;
 }
-/** 上一轮真实发出的系统提示词和当前要发的比较结果。 */
+/** 上次系统正文与当前预览的比较，不包含历史追加和失效通知。 */
 export type PromptViewLastSent = {
     readonly state: 'none';
 } | {
     readonly state: 'same';
 }
-/** firstDiff：第一个不同字符的位置，下一轮前缀缓存从这里开始失效。 */
+/** firstDiff 是完整正文中第一个不同字符的位置。 */
  | {
     readonly state: 'changed';
     readonly firstDiff: number;

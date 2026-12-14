@@ -169,7 +169,7 @@ function RoleImageEditor({
   const [appearance, setAppearance] = useState(storedAppearance)
   const [error, setError] = useState('')
   const [retry, setRetry] = useState<SavePatch>()
-  const pending = useRef<SavePatch>()
+  const pending = useRef<(SavePatch) | undefined>(undefined)
   const mounted = useRef(false)
   const savingRef = useRef(false)
   const [saving, setSaving] = useState(false)
@@ -186,7 +186,7 @@ function RoleImageEditor({
   const styleLoras = recipe?.styleLoras ?? []
   const savedTags = recipe?.styleTags ?? ''
   const styleTags = tagDraft ?? savedTags
-  const refineRequest = useRef<AbortController>()
+  const refineRequest = useRef<(AbortController) | undefined>(undefined)
   useLayoutEffect(() => {
     mounted.current = true
     return () => { mounted.current = false; refineRequest.current?.abort() }
@@ -558,7 +558,7 @@ function ModelFileSearchDialog({ model, type, hasKey, selectedId, addedIds, savi
   const [error, setError] = useState('')
   const attemptedPage = useRef(1)
   const sequence = useRef(0)
-  const active = useRef<AbortController>()
+  const active = useRef<(AbortController) | undefined>(undefined)
   const onResultsRef = useRef(onResults)
   onResultsRef.current = onResults
 

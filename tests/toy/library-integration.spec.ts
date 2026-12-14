@@ -65,8 +65,11 @@ describe('restored library data and persistence', () => {
 
   it('keeps the action list in runtime and only the selection rule in attached qqbot rules', () => {
     const host = new ToyHost(mkdtempSync(join(process.env['DSH_HOME']!, 'preset-prompt-')), () => {})
-    let runtime: (session: { id: string }) => string = () => ''
-    host.register({ extension: () => () => {}, runtime: (_name, text) => { runtime = typeof text === 'function' ? text : () => text; return () => {} } })
+    const rows = new Map<string, (session: { id: string }) => string>()
+    host.register({ extension: () => () => {}, runtime: (name, text) => {
+      rows.set(name, typeof text === 'function' ? text : () => text)
+      return () => { rows.delete(name) }
+    } })
     host.apply({ action: 'module.enable', enabled: true })
     host.settings.save({ ...defaultSettings(), enabled: true, display: { actions: true, countdown: true }, authorized: true })
     host.apply({ action: 'session.attach', claim: 'test-claim', expectedRevision: host.view().revision, expectedControlEpoch: host.view().controlEpoch, session: 'qq', status: 'ready' })
@@ -75,7 +78,14 @@ describe('restored library data and persistence', () => {
     expect(rules).toContain('标了“仅”的只在所列档使用；拿不准时写 auto，由程序从该档动作池选择')
     expect(rules).not.toMatch(/seconds|cycles/)
     expect(rules).not.toMatch(/"preset"|温柔正弦|渐快/)
+    const runtime = rows.get('device-actions')!, status = rows.get('device')!
     const text = runtime({ id: 'qq' })
+    const ready = status({ id: 'qq' })
+    expect(ready).not.toContain('可选动作')
+    host.sessions.setStatus('qq', 'paused')
+    expect(status({ id: 'qq' })).not.toBe(ready)
+    expect(runtime({ id: 'qq' })).toBe(text)
+    expect(status({ id: 'other' })).toBe('')
     expect(text).toContain('可选动作')
     for (const name of BASICS) expect(text).toContain(name)
     expect(text).toContain('向龟头快速推进，回根部时放慢')

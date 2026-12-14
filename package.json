@@ -1,6 +1,6 @@
 {
   "name": "dsh-qqbot",
-  "version": "0.60.9",
+  "version": "0.61.0-rc.3",
   "description": "QQ 聊天角色扮演：独立预设、角色、记忆、语音与可单独关闭的设备联动。",
   "keywords": [
     "deepseek-harness",
@@ -50,6 +50,8 @@
     "docs/funscript-storage.md",
     "docs/role-dynamics.md",
     "docs/release-0.45.0.md",
+    "docs/release-0.61.0-rc.2.md",
+    "docs/release-0.61.0-rc.3.md",
     "assets/*.png",
     "assets/*.gif",
     "assets/motion-presets/**",
@@ -61,12 +63,12 @@
   ],
   "engines": {
     "node": "^22.19.0 || >=24.0.0",
-    "dsh": ">=0.2.1"
+    "dsh": ">=0.2.1-rc.5 <=0.2.2 || >=0.2.2-0 <0.2.2 || 0.3.0-rc.1"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.5",
-    "@deepseek-ai/dsh-compaction-basic": ">=0.2.1 <0.3.0 || >=0.2.2-0 <0.2.2",
-    "@deepseek-ai/dsh-llm": ">=0.2.1 <0.3.0 || >=0.2.2-0 <0.2.2"
+    "@deepseek-ai/dsh-compaction-basic": ">=0.2.1-rc.5 <=0.2.2 || >=0.2.2-0 <0.2.2 || 0.3.0-rc.1",
+    "@deepseek-ai/dsh-llm": ">=0.2.1-rc.5 <=0.2.2 || >=0.2.2-0 <0.2.2 || 0.3.0-rc.1"
   },
   "dsh": {
     "bundle": {

@@ -440,7 +440,7 @@ type SourceRange = { from: number; to: number }
 function RangeEditor({ script, from, to, change, loop = false }: { script: MotionScript; from: number; to: number; change: (a: number,b: number) => void; loop?: boolean }) {
   const min = script.points[0]!.at, max = script.points.at(-1)!.at
   const track = useRef<HTMLDivElement>(null)
-  const drag = useRef<{ id: number; edge: 'from' | 'to'; x: number; y: number; from: number; to: number; active: boolean; width: number }>()
+  const drag = useRef<({ id: number; edge: 'from' | 'to'; x: number; y: number; from: number; to: number; active: boolean; width: number }) | undefined>(undefined)
   const [preview, setPreview] = useState<SourceRange>()
   const shown = preview ?? { from, to }
   const bounds = (edge: 'from' | 'to', range = { from, to }) => edge === 'from'

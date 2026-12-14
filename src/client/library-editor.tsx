@@ -120,7 +120,9 @@ function useLibraryEditor(target: EditorTarget, ui: UiState, voice: VoiceState, 
       if (seenVersion.current !== dataVersion) return undefined
       setView(next)
       // 名称变了头像首字跟着变，删了角色要去掉头像，改了默认角色时还没开始的会话跟着变：让各会话重读当前角色。
-      if (action.action === 'role.save' || action.action === 'role.meme-prompt.save' || action.action === 'role.proactivity-text.save' || action.action === 'role.remove' || action.action === 'role.default') ui.forgetRoles()
+      if (action.action === 'role.save' || action.action === 'role.meme-prompt.save' || action.action === 'role.proactivity-text.save'
+        || action.action === 'role.memory.save' || action.action === 'role.memory.consolidate'
+        || action.action === 'role.remove' || action.action === 'role.default') ui.forgetRoles()
       return next
     } catch (error) {
       if (onError) onError(messageOf(error))

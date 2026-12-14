@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest'
+import type { Message } from '@deepseek-ai/dsh-llm'
+import { dynamicsUpdate, visibleDynamics } from '../../src/role-dynamics/updates.ts'
 import { digest } from '../../src/role-dynamics/history.ts'
 import { RoleDynamicsService } from '../../src/role-dynamics/service.ts'
 import { initialValues } from '../../src/role-dynamics/validate.ts'
@@ -59,6 +61,36 @@ describe('atomic transactions, sources and lifecycle', () => {
 })
 
 describe('frozen turns and final success', () => {
+  it('只复用能在模型历史里逐项核对的已结算值，跨阶段仍明确更新设定', async () => {
+    const f = fixture()
+    let turn = await openTurn(f)
+    for (const [index, value] of [21, 30].entries()) {
+      const before = visibleDynamics(turn)
+      const message = { id: 'a-' + index, role: 'assistant', content: [{ type: 'tool-call', id: 'call',
+        name: 'qqbot_update_state', arguments: JSON.stringify({ changes: [{ name: '好感', value }] }) }] }
+      f.history.event('s', 'assistant/message', { turn: index + 1, message })
+      const seq = await candidate(f, turn, value, 'call', 'op-' + index)
+      const reply = { id: 'r-' + index, role: 'tool', source: { kind: 'tool', callId: 'call' }, toolCallId: 'call',
+        content: [{ type: 'text', text: '{"accepted":true}' }], isError: false }
+      f.history.event('s', 'tool/result', { turn: index + 1, message: reply }, { sourceEventSeqs: [seq] })
+      end(f, 'completed', true, index + 1)
+      const receipt = await f.service.settleTurn(turn)
+      expect(receipt.status).toBe('committed')
+      if (index === 1) {
+        await f.service.commit(f.target, operation(receipt.snapshot, f.owner, 'manual-name', [{ name: '称呼', value: '同学' }]))
+      }
+      turn = await openTurn(f, index + 2)
+      const history = [message, reply] as unknown as Message[]
+      const update = dynamicsUpdate(before, turn, history)
+      expect(update.evidence).toEqual(history)
+      const stage = index === 0 ? '' : '\n此前的动态设定已失效。\n新生效的动态设定：\n熟悉正文'
+      expect(update.text).toBe(index === 0 ? '' : '当前状态：{"称呼":"同学"}' + stage)
+      const missing = dynamicsUpdate(before, turn, history.slice(0, 1))
+      expect(missing.text).toBe(index === 0 ? '当前状态：{"好感":21}' : '当前状态：{"好感":30,"称呼":"同学"}' + stage)
+      expect(dynamicsUpdate(before, { ...turn, settled: [] }, history)).toEqual(missing)
+      expect(dynamicsUpdate(before, turn, [{ ...message, content: [] }, reply] as unknown as Message[])).toEqual(missing)
+    }
+  })
   it('same turn steps/retry share frozen identity and projection; same target twice does not increment twice', async () => {
     const f = fixture(); const handle = await openTurn(f)
     const first = await candidate(f, handle, 31); result(f, first)
@@ -124,6 +156,19 @@ describe('frozen turns and final success', () => {
     expect((await f.service.beginTurn(f.target, 0))!.projection).toEqual(handle.projection)
     end(f); const settled = await f.service.settleTurn(handle)
     expect(settled.status).toBe('conflict'); expect(settled.snapshot.values['好感']).toBe(80)
+    const next = await openTurn(f, 2)
+    expect(dynamicsUpdate(visibleDynamics(handle), next, []).text).toBe('当前状态：{"好感":80}\n此前的动态设定已失效。\n新生效的动态设定：\n亲近正文')
+  })
+  it('工具接收后手动改回原值，只在下一轮澄清一次', async () => {
+    const f = fixture(), turn = await openTurn(f)
+    const seq = await candidate(f, turn, 21)
+    result(f, seq); end(f)
+    const settled = await f.service.settleTurn(turn)
+    await f.service.commit(f.target, operation(settled.snapshot, f.owner, 'back', [{ name: '好感', value: 20 }]))
+    const next = await openTurn(f, 2)
+    expect(next.settled).toBeUndefined()
+    expect(dynamicsUpdate(visibleDynamics(turn), next, []).text).toBe('当前状态：{"好感":20}')
+    expect(dynamicsUpdate(visibleDynamics(next), next, []).text).toBe('')
   })
   it('flush failure blocks subsequent reads and preserves retryable candidates', async () => {
     const f = fixture(); const handle = await openTurn(f); const seq = await candidate(f, handle); result(f, seq); end(f)

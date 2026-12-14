@@ -7,6 +7,7 @@ import { isRecord } from '../storage.ts'
 import { presetForAgent } from '../agent-preset.ts'
 import type {} from '../index.ts'
 
+import { registerScoped, stepTool } from '../tool-compat.ts'
 import type { PromptValues } from './types.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -24,6 +25,8 @@ type ImageStartResult = { status: 'accepted' } | { status: 'appearance_required'
 export interface ImageRuntime {
   withSettingsWrite?<T>(work: () => Promise<T>): Promise<T>
   reloadSettings?(): void
+  /** 配置提交后计算，供同步捕获工具的宿主使用。 */
+  visible(): boolean
   prompts(): PromptValues
   available(signal: AbortSignal): Promise<boolean>
   start(agent: Agent, prompt: string, signal: AbortSignal, route?: ImageModelRoute, taskSignal?: AbortSignal): Promise<ImageStartResult>
@@ -41,17 +44,23 @@ function toolText(runtime?: ImageRuntime) {
   return { description: prompts?.toolDescription ?? IMAGE_DESCRIPTION, parameters }
 }
 export function toolDeclaration(input: AssembleContext): string {
-  const definition = input.agent && input.toolSet?.view(input.scope).get(IMAGE_TOOL)
+  const definition = stepTool(input, IMAGE_TOOL)
   if (!definition) return ''
-  // The complete QQ prompt replaces the host's generated PTC SDK section.
-  // Current hosts do not expose the selected executor to section providers.
-  const { description, parameters } = definition
+  return renderDeclaration(definition)
+}
+// 只在已确认预设的查看器读取缓存，不触发组装、查密钥或启动任务。
+export function previewImageTool(content: object): string {
+  const runtime = imageRuntimes.get(content)
+  return runtime?.visible() ? renderDeclaration(toolText(runtime)) : ''
+}
+function renderDeclaration({ description, parameters }: Pick<ToolDefinition, 'description' | 'parameters'>) {
   return `${description}\ntools.${IMAGE_TOOL}\n${JSON.stringify(parameters)}`
 }
 export const inject = ['qqbot', 'tools', 'agents', 'agentPresets']
 export function apply(ctx: Context) {
-  // Older runtimes silently ignore register's step condition.
-  if (typeof ctx.tools.resolve !== 'function') return
+  // 0.2.2 支持逐步 when。RC1 在 pre-step 之前已捕获工具，0.2.1 也没有 when。
+  const conditional = typeof (ctx.tools as { resolve?: unknown }).resolve === 'function'
+  const known = new Set<Agent>()
   const attached = new Map<Agent, () => void>()
   const pending = new Set<Agent>()
   const replace = (agent: Agent) => {
@@ -80,13 +89,16 @@ export function apply(ctx: Context) {
     return next()
   })
   const attach = (agent: Agent) => {
-    if (presetForAgent(ctx.agentPresets, agent) !== 'qqbot' || attached.has(agent)) return
+    if (presetForAgent(ctx.agentPresets, agent) !== 'qqbot') { known.delete(agent); return }
+    known.add(agent)
+    if (attached.has(agent) || (!conditional && !imageRuntimes.get(ctx.qqbot.content)?.visible())) return
     const definition: ToolDefinition = { name: IMAGE_TOOL, ...toolText(imageRuntimes.get(ctx.qqbot.content)),
       output: { schema: { type: 'object' }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
       async execute(args, exec) {
         if (exec.agent !== agent || exec.signal.aborted) throw new Error('绘图请求已取消')
         const runtime = imageRuntimes.get(ctx.qqbot.content)
         if (!runtime || presetForAgent(ctx.agentPresets, agent) !== 'qqbot') throw new Error('请先配置画图服务')
+        if (!conditional && !await runtime.available(exec.signal)) throw new Error('请先配置画图服务')
         if (!isRecord(args) || typeof args['prompt'] !== 'string') throw new Error('请提供画面描述')
         const config = agent.session.requestHeader()?.config
         const route = config && { provider: config.provider, model: config.model }
@@ -102,14 +114,19 @@ export function apply(ctx: Context) {
         return result
       },
     }
-    attached.set(agent, agent.ctx.tools.register(definition, {
-      when: async ({ signal }) => presetForAgent(ctx.agentPresets, agent) === 'qqbot'
-        && await imageRuntimes.get(ctx.qqbot.content)?.available(signal) === true,
-    }))
+    if (conditional) {
+      type Conditional = { register(tool: ToolDefinition, options: { when(input: { signal: AbortSignal }): Promise<boolean> }): () => void }
+      attached.set(agent, (agent.ctx.tools as Conditional).register(definition, {
+        when: async ({ signal }) => presetForAgent(ctx.agentPresets, agent) === 'qqbot'
+          && await imageRuntimes.get(ctx.qqbot.content)?.available(signal) === true,
+      }))
+    } else {
+      attached.set(agent, registerScoped(agent, definition))
+    }
   }
   ctx.effect(() => {
     const refresh = () => {
-      for (const agent of [...attached.keys()]) {
+      for (const agent of known) {
         if (agent.status && agent.status !== 'idle') pending.add(agent)
         else replace(agent)
       }
@@ -120,7 +137,7 @@ export function apply(ctx: Context) {
     return () => { listeners.delete(refresh) }
   }, 'qqbot: image tool updates')
   ctx.on('agent/created', ({ agent }) => { attach(agent) })
-  ctx.on('agent/disposed', ({ agent }) => { pending.delete(agent); attached.get(agent)?.(); attached.delete(agent) })
+  ctx.on('agent/disposed', ({ agent }) => { known.delete(agent); pending.delete(agent); attached.get(agent)?.(); attached.delete(agent) })
   if (ctx.get('agentPresets')) for (const agent of ctx.get('agents')?.list() ?? []) attach(agent)
-  ctx.effect(() => () => { for (const dispose of attached.values()) dispose(); attached.clear(); pending.clear() }, 'qqbot: image tools')
+  ctx.effect(() => () => { for (const dispose of attached.values()) dispose(); attached.clear(); pending.clear(); known.clear() }, 'qqbot: image tools')
 }

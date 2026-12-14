@@ -5,9 +5,10 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { QqbotContent } from './content.ts';
 import { type QqbotRegistryStore, type QqbotSession } from './registry.ts';
+export { renderRuntime } from './runtime-context.ts';
 export declare const name = "qqbot-prompt";
 export declare const inject: string[];
-/** `qqbot:prompt` 里的一段。name 沿用分段时的 section 名，供提示词查看器标出来源。 */
+/** RC1 的独立系统段，也是旧宿主 qqbot:prompt 和查看器的共同正文来源。 */
 export interface PromptPart {
     readonly name: string;
     readonly order: number;
@@ -30,6 +31,4 @@ export interface PromptFeatures {
  * session 为空时只剩不按会话求值的段落。
  */
 export declare function assembleParts(content: QqbotContent, store: QqbotRegistryStore, session: QqbotSession | undefined, features?: PromptFeatures): PromptPart[];
-/** `qqbot:runtime` context 的文本：每条一行 `名称: 内容`，空条目去掉。 */
-export declare function renderRuntime(store: QqbotRegistryStore, session: QqbotSession): string;
 export declare function apply(ctx: Context): void;

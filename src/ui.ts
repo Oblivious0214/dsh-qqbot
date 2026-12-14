@@ -13,6 +13,9 @@ import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type {} from '@deepseek-ai/dsh-client-connection'
 import { NO_ROLE } from './bindings.ts'
 import { presetForAgent } from './agent-preset.ts'
+import { admittedSections } from './prompt-sections.ts'
+import { SECTION_NAME } from './order.ts'
+import { memoryRule } from './memory-format.ts'
 import type { QqbotData } from './content.ts'
 import type {} from './index.ts'
 import { ROLE_ID_PATTERN } from './roles.ts'
@@ -261,7 +264,7 @@ export function applyUiAction(data: QqbotData, ui: UiStore, body: unknown): void
     case 'session.role': {
       const session = body['session']
       if (typeof session !== 'string' || !SESSION_ID_PATTERN.test(session)) throw new BadRequest('会话 id 无效')
-      data.bindings.set(session, body['role'] === null ? NO_ROLE : role())
+      data.selectRole(session, body['role'] === null ? NO_ROLE : role())
       return
     }
     default:
@@ -312,8 +315,62 @@ export function imageResponse(ui: UiStore, request: Request): Response {
 
 export const inject = ['qqbot', 'connection', 'agents', 'agentPresets']
 
+// 记忆上限 1500 字。按码点计算编辑距离，等长重写也能识别，首尾各改一字不会误报。
+export function substantialMemoryEdit(previous: string, current: string): boolean {
+  const threshold = 500
+  if (!current || previous === current) return false
+  const original = Array.from(previous), edited = Array.from(current)
+  if (Math.abs(original.length - edited.length) >= threshold) return true
+  // 多个会话共用同一角色时，日常小修无须逐份比较完整记忆。
+  let head = 0, tail = 0
+  const shorter = Math.min(original.length, edited.length)
+  while (head < shorter && original[head] === edited[head]) head++
+  while (head + tail < shorter && original.at(-1 - tail) === edited.at(-1 - tail)) tail++
+  if (Math.max(original.length, edited.length) - head - tail < threshold) return false
+  const a = original.slice(head, original.length - tail), b = edited.slice(head, edited.length - tail)
+  const distance = Array.from({ length: b.length + 1 }, (_, i) => i)
+  for (let i = 1; i <= a.length; i++) {
+    let diagonal = i - 1
+    distance[0] = i
+    for (let j = 1; j <= b.length; j++) {
+      const above = distance[j]!
+      distance[j] = a[i - 1] === b[j - 1] ? diagonal : Math.min(diagonal, above, distance[j - 1]!) + 1
+      diagonal = above
+    }
+  }
+  return distance[b.length]! >= threshold
+}
+
 export function apply(ctx: Context): void {
   const { content: data, ui } = ctx.qqbot
+  const notices = new WeakMap<object, { id: string; kind: 'persona' | 'memory' }>()
+  const agentFor = (id: string) => ctx.agents.get(id as Parameters<typeof ctx.agents.get>[0])
+  if (ctx.qqbot.rc1) {
+    ctx.effect(() => data.onContextChange((id, kind, previous) => {
+      const agent = agentFor(id)
+      if (!agent || presetForAgent(ctx.agentPresets, agent) !== 'qqbot') return
+      const session = agent.session
+      notices.delete(session)
+      const last = data.bindings.turnsOf(id).at(-1)
+      if (!last || !session.requestHeader()) return
+      const role = data.roleFor({ id })
+      if (!role) return
+      const active = admittedSections(session)
+      if (kind === 'persona') {
+        const persona = role.persona.trim()
+        if (last.role === role.id || Array.from(persona).length < 1000
+          || previous.trim() === persona || active.get(SECTION_NAME.PERSONA)?.text === persona) return
+      } else {
+        const memory = data.roleMemoryFor({ id })
+        if (active.get(SECTION_NAME.ROLE_MEMORY)?.text === memoryRule(memory)
+          || !substantialMemoryEdit(previous, memory)) return
+      }
+      notices.set(session, { id: randomUUID(), kind })
+    }), 'qqbot: old conversation notice')
+    ctx.on('session/event', (session, event) => {
+      if (event.type === 'turn/start' || event.type === 'compaction/summary') notices.delete(session)
+    })
+  }
   ctx.effect(() => ctx.connection.fetch.register({
     path: '/api/qqbot/device-intro.gif',
     methods: ['GET'],
@@ -355,7 +412,11 @@ export function apply(ctx: Context): void {
           return fail(409, 'failed', error instanceof Error ? error.message : String(error))
         }
       }
-      return json(200, uiView(data, ui, sessionParam(request)))
+      const id = sessionParam(request)
+      const view = uiView(data, ui, id)
+      const agent = ctx.qqbot.rc1 && id ? agentFor(id) : undefined
+      const contextNotice = agent && presetForAgent(ctx.agentPresets, agent) === 'qqbot' ? notices.get(agent.session) : undefined
+      return json(200, contextNotice && view.session ? { ...view, session: { ...view.session, contextNotice } } : view)
     }),
   }), 'qqbot: ui route')
   ctx.effect(() => ctx.connection.fetch.register({

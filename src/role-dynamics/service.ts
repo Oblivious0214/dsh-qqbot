@@ -6,7 +6,7 @@ import type { JournalStore } from './store.ts'
 import { DynamicsError, fail, type ModelProjection, type RoleDynamicsConfig, type Values } from './types.ts'
 import { initialValues, jsonData, normalizeName, object, validateConfig, validateValue, validateValues } from './validate.ts'
 
-import type { Target, Snapshot, SourceHandle, Operation, CommitStatus, CommitResult, TurnHandle } from './contracts.ts'
+import type { Target, Snapshot, SourceHandle, Operation, CommitStatus, CommitResult, TurnHandle, SettledCall } from './contracts.ts'
 export type { Target, Snapshot, SourceHandle, Operation, CommitStatus, CommitResult, TurnHandle } from './contracts.ts'
 interface Source { identity: string; kind: 'owner' | 'plugin' | 'ai'; active: boolean }
 interface Receipt { key: string; payload: string; result: CommitResult }
@@ -171,8 +171,8 @@ export class RoleDynamicsService {
     const values = planEvolution(previous, next, [{ progressId: snapshot.progressId, values: snapshot.values }], edge.renames).migrate(snapshot.values)
     return this.migrate(journal, { ...snapshot, values, configRevision: edge.to }, to, visited)
   }
-  private validCandidate(cut: HistoryCut, turn: Turn, candidate: Candidate): boolean {
-    return prefixes(cut)[candidate.callSeq + 1] === candidate.callPrefix
+  private validCandidate(cut: HistoryCut, turn: Turn, candidate: Candidate, chain = prefixes(cut)): boolean {
+    return chain[candidate.callSeq + 1] === candidate.callPrefix
       && successfulCall(cut, turn.start.seq, candidate.callSeq, candidate.callId)
   }
   /** Replay records and durable candidates against a precise cut without changing the parent. */
@@ -350,6 +350,48 @@ export class RoleDynamicsService {
   projectModel(target: Target): Promise<ModelProjection | undefined> {
     return this.run(async () => { const ctx = await this.context(target); return ctx ? freeze(projectModel(ctx.config, this.current(ctx.journal, ctx.progress, ctx.cut, ctx.config).values)) : undefined })
   }
+  /** 仅为紧邻的已结算轮次提供证据。核对持久日志中的最终候选，稍后再核对实际模型投影。 */
+  private previousUpdates(progress: Progress, turn: Turn, cut: HistoryCut): Pick<TurnHandle, 'settled' | 'corrections'> {
+    const prior = progress.turns.findLast(item => item.start.seq < turn.start.seq)
+    if (!prior?.candidates.length || !matches(prior.start, cut, false)) return {}
+    const end = turnEnd(cut, prior.start.seq)
+    if (!end || end.seq >= turn.start.seq || cut.events.slice(end.seq + 1, turn.start.seq).some(e => e.type === 'turn/start')) return {}
+    const record = progress.records.findLast(item => item.turnId === prior.id)
+    const attempts = [...prior.candidates].sort((a, b) => a.callSeq - b.callSeq)
+    const chain = prefixes(cut)
+    const candidates = attempts.filter(candidate => this.validCandidate(cut, prior, candidate, chain))
+    // 另一来源在轮次间改了其他字段，不会否定本次提交中仍然一致的值。
+    const committed = !prior.revoked && prior.result?.status === 'committed' && record?.status === 'committed'
+      && record.source === 'ai' && record.anchor.seq === end.seq && matches(record.anchor, cut, false)
+      && record.snapshot.progressId === turn.snapshot.progressId && record.snapshot.generation === turn.snapshot.generation
+      && record.snapshot.dataEpoch === turn.snapshot.dataEpoch && record.snapshot.configRevision === turn.snapshot.configRevision
+      && record.snapshot.revision <= turn.snapshot.revision && digest(candidates) === record.payloadDigest
+    const settled: SettledCall[] = [], corrections: string[] = []
+    for (const field of turn.projection.fields) {
+      if (!field.writable) continue
+      // 接收后取消、结算冲突或用户改回原值时，不能让历史里的工具参数冒充最终值。
+      const attempted = attempts.findLast(c => c.changes.some(change => change.name === field.name))
+      if (attempted && attempted.changes.find(change => change.name === field.name)?.value !== field.value) {
+        corrections.push(field.name)
+      }
+      if (!committed || record.snapshot.values[field.name] !== field.value) continue
+      const candidate = candidates.findLast(c => c.changes.some(change => change.name === field.name))
+      if (!candidate) continue
+      const call = cut.events[candidate.callSeq]!
+      // run_code 的子派发不等于可回放的 Native 参数，不能从代码文本猜值。
+      if (call.type !== 'tool/call') continue
+      const assistant = cut.events.slice(prior.start.seq + 1, call.seq).findLast(event => event.type === 'assistant/message'
+        && event.data.turn === call.data.turn && event.data.step === call.data.step && !event.data.interrupted)
+      const response = cut.events.slice(call.seq + 1, end.seq).find(event => event.type === 'tool/result' && event.sourceEventSeqs?.includes(call.seq))
+      const assistantId = (assistant?.data.message as { id?: unknown } | undefined)?.id
+      const resultId = (response?.data.message as { id?: unknown } | undefined)?.id
+      if (typeof assistantId === 'string' && typeof resultId === 'string') {
+        settled.push({ field: field.name, callId: candidate.callId, assistantId, resultId })
+      }
+    }
+    return { ...settled.length ? { settled } : {}, ...corrections.length ? { corrections } : {} }
+  }
+
   beginTurn(target: Target, turnStart: number): Promise<TurnHandle | undefined> {
     return this.run(async () => {
       const ctx = await this.stableContext(target)
@@ -364,7 +406,8 @@ export class RoleDynamicsService {
         ctx.progress.turns.push(turn); this.save(ctx.journal)
       }
       const token = this.turnToken(target, turn.id, ctx.progress.generation)
-      return freeze({ token, snapshot: clone(turn.snapshot), projection: clone(turn.projection), source: this.ai })
+      return freeze({ token, snapshot: clone(turn.snapshot), projection: clone(turn.projection), source: this.ai,
+        ...this.previousUpdates(ctx.progress, turn, ctx.cut) })
     })
   }
   private turnToken(target: Target, turnId: string, generation: string): string {

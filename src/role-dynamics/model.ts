@@ -18,3 +18,4 @@ export const UPDATE_PARAMETERS = {
     properties: { name: { type: 'string' }, value: { oneOf: [{ type: 'number' }, { type: 'string' }, { type: 'boolean' }] } },
   } } },
 } as const
+export const UPDATE_DECLARATION = `tools.${UPDATE_TOOL}\n${JSON.stringify({ name: UPDATE_TOOL, description: UPDATE_DESCRIPTION, parameters: UPDATE_PARAMETERS })}`

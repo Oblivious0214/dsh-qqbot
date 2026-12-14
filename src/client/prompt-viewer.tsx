@@ -105,11 +105,11 @@ function SystemParts({ view, bySource, onEdit }: { readonly view: PromptView; re
 
 function LastSentState({ view }: { readonly view: PromptView }) {
   const last = view.lastSent
-  if (last.state === 'none') return <div className="qv-state">本次启动后这个会话还没有发出请求，下面是下一轮将要发送的内容。</div>
-  if (last.state === 'same') return <div className="qv-state">和上一轮发给模型的系统提示词一致，下一轮前缀缓存可以命中。</div>
+  if (last.state === 'none') return <div className="qv-state">本次启动后还没有组装记录。下面是下一轮预览。</div>
+  if (last.state === 'same') return <div className="qv-state">系统正文与上次组装一致。预览只统计当前生效的内容。</div>
   const part = view.system.parts.find(p => p.start + p.text.length >= last.firstDiff)
   return <div className="qv-state qv-warn">
-    和上一轮不同：从第 {last.firstDiff} 个字符{part === undefined ? '' : `（${part.name}）`}开始变化，下一轮这之后的前缀缓存会失效。上一轮共 {last.previousLength} 字符。
+    与上次组装相比，正文从第 {last.firstDiff} 个字符{part === undefined ? '' : `（${part.name}）`}开始变化。上次共 {last.previousLength} 字符。实际追加量和缓存命中情况取决于模型请求。
   </div>
 }
 
@@ -120,7 +120,7 @@ function ViewerBody({ load, bySource, onEdit }: { readonly load: Load; readonly 
   return <>
     <LastSentState view={view} />
     {view.dynamics && <details className="qv-group" open><summary>动态设定</summary>
-      <details className="qv-item"><summary><b>本轮实际冻结输入</b></summary><pre>{view.dynamics.actual ?? '本次启动后还没有动态请求'}</pre></details>
+      <details className="qv-item"><summary><b>上次组装时的完整状态</b></summary><pre>{view.dynamics.actual ?? '本次启动后还没有动态请求'}</pre></details>
       <details className="qv-item"><summary><b>下轮预览</b></summary><pre>{view.dynamics.preview}</pre></details>
     </details>}
     <details className="qv-group" open>
@@ -128,7 +128,7 @@ function ViewerBody({ load, bySource, onEdit }: { readonly load: Load; readonly 
       <SystemParts view={view} bySource={bySource} onEdit={onEdit} />
     </details>
     <details className="qv-group" open>
-      <summary>runtime context · {view.contexts.length} 条（不影响系统提示词前缀）</summary>
+      <summary>运行时信息 · 当前生效 {view.contexts.length} 条</summary>
       {view.contexts.length === 0
         ? <div className="qv-empty">没有内容</div>
         : view.contexts.map(item => <details key={item.name} className="qv-item">
@@ -223,9 +223,22 @@ export function installPromptView(ctx: Context, openEditor: OpenEditor): void {
         disposeView = undefined
       }
     }
-    const stopCurrent = current.subscribe(sync)
-    const stopList = ctx.sessions.list.subscribe(sync)
-    sync()
-    return () => { stopCurrent(); stopList(); disposeView?.() }
+    // 切换时旧 binding 已销毁，旧 Provider 要到 React 提交后才撤销。
+    // 等视图完成一次绘制后再调整槽位，避免 refreshViews 访问旧会话。
+    let frame: number | undefined
+    const schedule = () => {
+      if (frame !== undefined) return
+      frame = requestAnimationFrame(() => {
+        frame = requestAnimationFrame(() => { frame = undefined; sync() })
+      })
+    }
+    const stopCurrent = current.subscribe(schedule)
+    const stopList = ctx.sessions.list.subscribe(schedule)
+    schedule()
+    return () => {
+      stopCurrent(); stopList()
+      if (frame !== undefined) cancelAnimationFrame(frame)
+      disposeView?.()
+    }
   })
 }

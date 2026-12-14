@@ -6,7 +6,7 @@ import { QqbotData } from '../src/content.ts'
 import { JailbreakStore } from '../src/presets.ts'
 import { RoleLibrary } from '../src/roles.ts'
 import { apply as applyRoleCommand, runRole } from '../src/role-command.ts'
-import { apply, applyUiAction, UiStore } from '../src/ui.ts'
+import { apply, applyUiAction, substantialMemoryEdit, UiStore } from '../src/ui.ts'
 import { Maintenance } from '../src/maintenance.ts'
 import { dshHome, dataDir } from '../src/storage.ts'
 import { importConfiguration, previewConfiguration } from '../src/config-import.ts'
@@ -18,6 +18,47 @@ function fixture() {
   return { data, ui: new UiStore(dir, warn) }
 }
 describe('对话空闲时切换角色', () => {
+  it('RC1 只提醒确实影响已有 QQ 对话的长人设和手动记忆更新，下一轮清除', async () => {
+    const { data, ui } = fixture()
+    const id = 'notice'
+    data.roles.save({ id: 'lengthy', name: '长角色', description: '', persona: '甲'.repeat(1000) }, true)
+    const session = { id, requestHeader: () => ({}), deriveMessages: () => [] }
+    const agent = { session, status: 'idle', inbox: { nextTurn: [], nextStep: [] } }
+    let handler!: (request: Request) => Promise<Response>
+    let event!: (session: object, event: { type: string }) => void
+    apply({ qqbot: { rc1: true, content: data, ui, maintenance: new Maintenance(dshHome(), () => {}) },
+      agents: { get: (key: string) => key === id ? agent : undefined },
+      agentPresets: { presetForSession: () => 'qqbot' },
+      effect: (fn: () => unknown) => fn(), on: (_: string, callback: typeof event) => { event = callback },
+      connection: { fetch: { register: (route: any) => { if (route.path.includes('/ui')) handler = route.fetch } } },
+    } as unknown as Context)
+    const notice = async () => (await (await handler(new Request('http://local/api/qqbot/ui?session=' + id))).json()).session.contextNotice
+    data.selectRole(id, 'lengthy')
+    expect(await notice()).toBeUndefined()
+    data.selectRole(id, 'alice')
+    data.recordTurn({ id }, 1)
+    data.selectRole(id, 'lengthy')
+    expect((await notice()).kind).toBe('persona')
+    expect(data.roleIdFor({ id })).toBe('lengthy')
+    event(session, { type: 'turn/start' })
+    data.recordTurn({ id }, 2)
+    data.settle({ id })
+    data.memories.save('lengthy', '## 关系\n' + '甲'.repeat(500))
+    data.applyMemory(id, 'lengthy')
+    expect(await notice()).toBeUndefined()
+    data.memories.save('lengthy', '## 关系\n' + '乙'.repeat(500))
+    data.applyMemoryToRole('lengthy')
+    expect((await notice()).kind).toBe('memory')
+    event(session, { type: 'compaction/summary' })
+    expect(await notice()).toBeUndefined()
+  })
+
+  it('记忆改动按码点计数，少量首尾改动和清空不告警', () => {
+    expect(substantialMemoryEdit('甲'.repeat(500), '乙'.repeat(500))).toBe(true)
+    expect(substantialMemoryEdit('甲'.repeat(1450), '乙' + '甲'.repeat(1448) + '乙')).toBe(false)
+    expect(substantialMemoryEdit('', '🐱'.repeat(499))).toBe(false)
+    expect(substantialMemoryEdit('甲'.repeat(900), '')).toBe(false)
+  })
   it.each(['current', 'no-turn-boundary'])('%s 宿主允许空白 QQ 对话选择角色，按当前绑定判断预设', async host => {
     const { data, ui } = fixture()
     let handler!: (request: Request) => Promise<Response>

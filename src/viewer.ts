@@ -14,10 +14,13 @@ import type {} from './index.ts'
 import { CONTEXT_NAME, SECTION_NAME } from './order.ts'
 import type {} from '@deepseek-ai/dsh-tools'
 import { MEME_TOOL } from './format.ts'
+import { hasTool, ptcMode } from './tool-compat.ts'
+import { UPDATE_DECLARATION } from './role-dynamics/model.ts'
+import { previewImageTool } from './image-generation/tool.ts'
 import { toolDeclaration as memeToolDeclaration } from './meme-agent.ts'
 import { presetForAgent } from './agent-preset.ts'
 import { assembleParts, PART_SEPARATOR, type PromptFeatures } from './prompt.ts'
-import { resolveText, type QqbotRegistryStore, type QqbotSession } from './registry.ts'
+import { resolveText, runtimeLine, type QqbotRegistryStore, type QqbotSession } from './registry.ts'
 import {
   PRESET_ID, PROMPT_VIEW_PATH,
   type PromptView, type PromptViewContextItem, type PromptViewError, type PromptViewLastSent, type PromptViewTool,
@@ -67,13 +70,13 @@ export function buildPromptView(input: PromptViewInput): PromptView {
       source: 'DSH',
     })
   }
-  // qqbot:runtime 在模型那里是一条 context，每行一个登记；这里按登记拆开，便于标出来源。
+  // 展示当前有效内容，首次快照和后续独立通知都沿用各登记的原文。
   for (const item of store.snapshot().runtime) {
     const text = resolveText(item.text, session)
     if (text === '') continue
     contexts.push({
       name: `${CONTEXT_NAME.RUNTIME} · ${item.name}`,
-      text: `${item.name}: ${text}`,
+      text: runtimeLine(item.name, text),
       ...item.source === undefined ? {} : { source: item.source },
     })
   }
@@ -132,6 +135,9 @@ export function apply(ctx: Context): void {
       // working-directory 是可选读取；get() 只读投影状态，不做文件 I/O。
       const workingDirectory = ctx.get('workingDirectory')?.get(agent.session)
       const { content, store, lastPrompt } = ctx.qqbot
+      const roleId = content.roleIdFor({ id: agent.id })
+      const config = roleId === undefined ? undefined : content.roles.configuration(roleId)
+      const writable = config?.enabled && config.fields.some(field => field.visible && field.aiWritable)
       const view = buildPromptView({
         session: { id: agent.id },
         content,
@@ -140,11 +146,14 @@ export function apply(ctx: Context): void {
         workingDirectory,
         tools,
         // 查看器显示的是下一轮要发的内容，所以按当前登记的工具判断，不看上一轮请求。
-        // send_meme 没有 when 条件，登记了就会进下一轮的工具集。
-        features: { meme: ctx.get('tools')?.get(MEME_TOOL, agent) !== undefined, memeTool: memeToolDeclaration(ctx, { agent, scope: agent }) },
+        features: {
+          meme: hasTool(ctx, { agent, scope: agent }, MEME_TOOL),
+          memeTool: memeToolDeclaration(ctx, { agent, scope: agent }),
+          dynamicsTool: writable && ptcMode(ctx, { agent, scope: agent }) ? UPDATE_DECLARATION : '',
+          imageTool: previewImageTool(content),
+        },
       })
-      const roleId = content.roleIdFor({ id: agent.id })
-      if (roleId !== undefined && content.roles.configuration(roleId)?.enabled) {
+      if (config?.enabled) {
         try {
           const actual = ctx.qqbot.lastDynamics.get(agent)
           return json(200, { ...view, dynamics: { ...actual === undefined ? {} : { actual }, preview: await ctx.qqbot.dynamicsHost.preview(agent.id) } })

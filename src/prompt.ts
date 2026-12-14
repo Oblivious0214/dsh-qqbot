@@ -18,11 +18,15 @@ import * as roleCommand from './role-command.ts'
 import * as roleDynamics from './role-dynamics/agent.ts'
 import * as memeAgent from './meme-agent.ts'
 import * as imageAgent from './image-generation/tool.ts'
+import { hasTool } from './tool-compat.ts'
+import { installScopedSections } from './prompt-sections.ts'
+import { renderRuntime, runtimeFor, trackRuntime } from './runtime-context.ts'
+export { renderRuntime } from './runtime-context.ts'
 
 export const name = 'qqbot-prompt'
 export const inject = ['systemPrompt', 'qqbot']
 
-/** `qqbot:prompt` 里的一段。name 沿用分段时的 section 名，供提示词查看器标出来源。 */
+/** RC1 的独立系统段，也是旧宿主 qqbot:prompt 和查看器的共同正文来源。 */
 export interface PromptPart {
   readonly name: string
   readonly order: number
@@ -53,9 +57,8 @@ function sessionOf(context: AssembleContext): QqbotSession | undefined {
 
 /** 真实组装带着本步放行的工具集；send_meme 不在里面（没装 dsh-meme、被关掉）时不写表情规则。 */
 function featuresOf(ctx: Context, context: AssembleContext): PromptFeatures {
-  return { meme: context.toolSet !== undefined ? context.toolSet.view(context.scope).has(MEME_TOOL)
-    : context.agent !== undefined && ctx.get('tools')?.get(MEME_TOOL, context.agent) !== undefined,
-  memeTool: memeAgent.toolDeclaration(ctx, context), imageTool: imageAgent.toolDeclaration(context) }
+  return { meme: hasTool(ctx, context, MEME_TOOL),
+    memeTool: memeAgent.toolDeclaration(ctx, context), imageTool: imageAgent.toolDeclaration(context) }
 }
 
 /**
@@ -98,38 +101,24 @@ export function assembleParts(
     .sort((a, b) => a.order - b.order || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
 }
 
-/** `qqbot:runtime` context 的文本：每条一行 `名称: 内容`，空条目去掉。 */
-export function renderRuntime(store: QqbotRegistryStore, session: QqbotSession): string {
-  return store.snapshot().runtime
-    .map(item => ({ name: item.name, text: resolveText(item.text, session) }))
-    .filter(item => item.text !== '')
-    .map(item => `${item.name}: ${item.text}`)
-    .join('\n')
-}
-
 export function apply(ctx: Context): void {
   const { content, store } = ctx.qqbot
 
-  // complete：本会话的系统提示词只有这一段。DSH 自带段落（身份行、present 说明、源码目录、
-  // Web GUI）和其他插件的 section 都不会进入 qqbot 会话；工具 schema 不受影响。
-  // 每次组装时现读登记，外部条目增删不需要重新注册。
-  ctx.systemPrompt.section({
-    name: SECTION_NAME.PROMPT,
-    order: PROMPT_ORDER,
-    complete: true,
-    interpolate: false,
-    text: (context) => {
-      ctx.qqbot.maintenance.assertAvailable()
-      const session = sessionOf(context)
-      // 只有 agent-loop 的真实组装带 agent（agent-loop/src/agent.ts）。新会话在这里定下角色，之后改默认角色不影响它。
-      if (session !== undefined) content.settle(session)
-      const text = assembleParts(content, store, session, { ...featuresOf(ctx, context), dynamicsTool: roleDynamics.toolDeclaration(ctx, context) }).map(part => part.text).join(PART_SEPARATOR)
-      // 这份记录就是发给模型的系统提示词。
-      if (context.agent !== undefined) ctx.qqbot.lastPrompt.set(context.agent, text)
-      return text
-    },
+  const assemble = (context: AssembleContext) => {
+    ctx.qqbot.maintenance.assertAvailable()
+    const session = sessionOf(context)
+    if (session !== undefined) content.settle(session)
+    const parts = assembleParts(content, store, session, { ...featuresOf(ctx, context), dynamicsTool: roleDynamics.toolDeclaration(ctx, context) })
+    if (context.agent) ctx.qqbot.lastPrompt.set(context.agent, parts.map(part => part.text).join(PART_SEPARATOR))
+    return parts
+  }
+  if (ctx.qqbot.rc1) installScopedSections(ctx, store, assemble)
+  else ctx.systemPrompt.section({
+    name: SECTION_NAME.PROMPT, order: PROMPT_ORDER, complete: true, interpolate: false,
+    text: context => assemble(context).map(part => part.text).join(PART_SEPARATOR),
   })
 
+  trackRuntime(ctx, store)
   // required：persona 设了 includeRuntimeContext: false，可选 context 都被去掉，qqbot 自己的运行时状态要保留。
   ctx.systemPrompt.context({
     name: CONTEXT_NAME.RUNTIME,
@@ -138,7 +127,7 @@ export function apply(ctx: Context): void {
     interpolate: false,
     text: (context) => {
       const session = sessionOf(context)
-      return session === undefined ? '' : renderRuntime(store, session)
+      return session === undefined ? '' : runtimeFor(context.agent!)?.runtime() ?? renderRuntime(store, session)
     },
   })
 

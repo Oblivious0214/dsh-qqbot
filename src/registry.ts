@@ -120,3 +120,8 @@ function withSource(source: string | undefined): QqbotSource {
 export function resolveText(text: QqbotText, session: QqbotSession): string {
   return typeof text === 'function' ? text(session) : text
 }
+
+/** 动作目录保留原有标题，与设备在线状态独立比较。 */
+export function runtimeLine(name: string, text: string): string {
+  return name === 'device-actions' ? text : `${name}: ${text}`
+}

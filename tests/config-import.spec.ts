@@ -10,6 +10,7 @@ import { importConfiguration, previewConfiguration } from '../src/config-import.
 import { parseConfigurationPackage, serializeConfigurationPackage } from '../src/config-package.ts'
 import { defaults, loadSettings, promptsFor } from '../src/image-generation/settings.ts'
 import { applyLibraryAction, libraryView } from '../src/library.ts'
+import { openMemories, sealMemories } from '../src/memory-transfer.ts'
 import { JailbreakStore } from '../src/presets.ts'
 import { RoleLibrary } from '../src/roles.ts'
 import * as host from '../src/index.ts'
@@ -40,6 +41,21 @@ afterEach(() => {
 })
 
 describe('portable configuration', () => {
+  it('transfers encrypted role memories separately, excluding unrelated fields and session data', async () => {
+    const { data: d } = data()
+    apply(d)
+    const id = d.roles.list()[0]!.id
+    const memory = d.memories.save(id, '## 称呼与身份\n- 小禾\n## 约定与待办\n- 周日看展')
+    const view = libraryView(d)
+    const password = 'temporary-test-password'
+    const file = await sealMemories(view.roles.map(r => ({ ...r, memory: r.memory! })), password)
+    expect(JSON.stringify(file)).not.toMatch(/小禾|测试角色|temporary-test-password/)
+    expect(await openMemories(file, password)).toEqual([{ name: '测试角色', memory }])
+    expect(JSON.stringify(serializeConfigurationPackage(view))).not.toContain('小禾')
+    await expect(openMemories(file, password + 'x')).rejects.toThrow()
+    await expect(openMemories({ ...file, ciphertext: 'AAAA' + file.ciphertext.slice(4) }, password)).rejects.toThrow()
+  })
+
   it('previews without writing, imports generated keys and resolves references by name', () => {
     const { dir, data: d } = data()
     const preview = previewConfiguration(d, config, options)

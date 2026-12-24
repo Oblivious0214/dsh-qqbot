@@ -3,7 +3,8 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { AssembleContext } from '@deepseek-ai/dsh-system-prompt';
 import type { PromptPart } from './prompt.ts';
 import type { QqbotRegistryStore } from './registry.ts';
-export declare function isRc1Host(): boolean;
+export declare function hostVersion(): string | undefined;
+export declare function supportsScopedSections(version: string | undefined): boolean;
 interface ActiveSection {
     order: number;
     text: string;

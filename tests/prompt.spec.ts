@@ -4,6 +4,8 @@ import { NO_ROLE } from '../src/bindings.ts'
 import * as host from '../src/index.ts'
 import * as prompt from '../src/prompt.ts'
 import { assembleParts } from '../src/prompt.ts'
+import { supportsScopedSections } from '../src/prompt-sections.ts'
+import { isolateComputerUse } from '../src/tool-compat.ts'
 import { memeRule, SEGMENT_RULE, VOICE_RULE } from '../src/format.ts'
 import { SECTION_NAME } from '../src/order.ts'
 import { QqbotRegistryStore } from '../src/registry.ts'
@@ -42,12 +44,12 @@ function render(map: Map<string, Entry>, input: AssembleInput = {}) {
 }
 
 /** host 层 qqbot + 预设内提示词插件；viewer 依赖的服务不提供，它不会加载。 */
-async function setup(rc1 = false) {
+async function setup(scopedSections = false) {
   const root = new Context()
   onTestFinished(() => root.fiber.dispose())
   await root.plugin(FakeSystemPrompt)
   await root.plugin(host)
-  Object.defineProperty(root.qqbot, 'rc1', { value: rc1 })
+  Object.defineProperty(root.qqbot, 'scopedSections', { value: scopedSections })
   const promptFiber = await root.plugin(prompt)
   const systemPrompt = root.get('systemPrompt') as unknown as FakeSystemPrompt
   return {
@@ -97,8 +99,43 @@ describe('registry', () => {
 })
 
 describe('prompt plugin', () => {
-  it('RC1 只准入 QQ 自己的有序段，撤销历史中已移除的扩展并保留宿主上下文', async () => {
-    const fake = await setup(true)
+  it('RC5 QQ 预设过滤本地电脑操作，保留原根限制、工具身份和 PTC 执行入口', () => {
+    const image = { name: 'qqbot_generate_image' }
+    const all = [image, { name: 'cua' }, { name: 'cua_run_code' }]
+    let visible = all
+    const source = {
+      get: (name: string) => visible.find(tool => tool.name === name),
+      getAll: () => visible,
+    }
+    const guards: ((call: { name: string }) => string | undefined)[] = []
+    const roots: (typeof source)[] = []
+    const ctx = { tools: {
+      guard: (guard: typeof guards[number]) => guards.push(guard),
+      selectBaseRoot: () => source,
+      setRoot: (root: typeof source) => roots.push(root),
+    } } as unknown as Context
+    isolateComputerUse(ctx)
+    expect(roots[0]!.getAll()).toEqual([image])
+    expect(roots[0]!.get(image.name)).toBe(image)
+    for (const name of ['cua', 'cua_run_code']) expect(roots[0]!.get(name)).toBeUndefined()
+    visible = []
+    expect(roots[0]!.getAll()).toEqual([])
+    visible = [{ name: 'run_code' }]
+    isolateComputerUse(ctx)
+    expect(roots).toHaveLength(1)
+    for (const guard of guards) {
+      for (const name of ['cua', 'cua_run_code']) expect(guard({ name })).toBeTruthy()
+      for (const name of ['run_code', image.name]) expect(guard({ name })).toBeUndefined()
+    }
+  })
+
+  it('仅对明确支持的 0.3.0 宿主启用分段，旧版、未知版本和未验证的预发布版仍用 complete', () => {
+    for (const version of ['0.3.0-rc.1', '0.3.0-rc.5']) expect(supportsScopedSections(version)).toBe(true)
+    for (const version of ['0.2.2-rc.5', '0.3.0-rc.4', undefined]) expect(supportsScopedSections(version)).toBe(false)
+  })
+
+  it('分段宿主只准入 QQ 自己的有序段，撤销历史中已移除的扩展并保留宿主上下文', async () => {
+    const fake = await setup(supportsScopedSections('0.3.0-rc.5'))
     const { root, qqbot, systemPrompt } = fake
     const remove = qqbot.extension({ name: 'sample', text: '原样 {{key}}' })
     const history: unknown[] = []

@@ -16,7 +16,7 @@ import { initializeDefaultConfiguration } from './defaults.ts'
 import * as library from './library.ts'
 import { MemoryCoordinator } from './memory-coordinator.ts'
 import { JailbreakStore } from './presets.ts'
-import { isRc1Host } from './prompt-sections.ts'
+import { hostVersion, supportsScopedSections } from './prompt-sections.ts'
 import { QqbotRegistryStore, type QqbotExtensionEntry, type QqbotRegistry, type QqbotRoleInfo, type QqbotSession, type QqbotText } from './registry.ts'
 import { MemoryStore } from './role-memory.ts'
 import { RoleLibrary } from './roles.ts'
@@ -48,12 +48,16 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
+const dshVersion = hostVersion()
+
 /**
  * `ctx.qqbot`：外部插件只用 QqbotRegistry 部分；其余成员供本插件的预设内组件和查看器读取。
  * 是 cordis Service，所以方法里的 `this.ctx` 是调用方的 Context，登记时能记下来源插件。
  */
 export class QqbotService extends Service implements QqbotRegistry {
-  readonly rc1 = isRc1Host()
+  /** 保留原有公开属性的精确版本语义。分段能力由 scopedSections 判断。 */
+  readonly rc1 = dshVersion === '0.3.0-rc.1'
+  readonly scopedSections = supportsScopedSections(dshVersion)
   backgroundReplies: BackgroundReplies | undefined
   openAutoReply(session: string, hooks: BackgroundReplyHooks): BackgroundReplyHandle {
     if (!this.backgroundReplies) throw new Error('QQ Bot 自动接话组件未就绪。')

@@ -345,7 +345,7 @@ export function apply(ctx: Context): void {
   const { content: data, ui } = ctx.qqbot
   const notices = new WeakMap<object, { id: string; kind: 'persona' | 'memory' }>()
   const agentFor = (id: string) => ctx.agents.get(id as Parameters<typeof ctx.agents.get>[0])
-  if (ctx.qqbot.rc1) {
+  if (ctx.qqbot.scopedSections) {
     ctx.effect(() => data.onContextChange((id, kind, previous) => {
       const agent = agentFor(id)
       if (!agent || presetForAgent(ctx.agentPresets, agent) !== 'qqbot') return
@@ -414,7 +414,7 @@ export function apply(ctx: Context): void {
       }
       const id = sessionParam(request)
       const view = uiView(data, ui, id)
-      const agent = ctx.qqbot.rc1 && id ? agentFor(id) : undefined
+      const agent = ctx.qqbot.scopedSections && id ? agentFor(id) : undefined
       const contextNotice = agent && presetForAgent(ctx.agentPresets, agent) === 'qqbot' ? notices.get(agent.session) : undefined
       return json(200, contextNotice && view.session ? { ...view, session: { ...view.session, contextNotice } } : view)
     }),

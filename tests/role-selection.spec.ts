@@ -18,7 +18,7 @@ function fixture() {
   return { data, ui: new UiStore(dir, warn) }
 }
 describe('对话空闲时切换角色', () => {
-  it('RC1 只提醒确实影响已有 QQ 对话的长人设和手动记忆更新，下一轮清除', async () => {
+  it('分段宿主只提醒确实影响已有 QQ 对话的长人设和手动记忆更新，下一轮清除', async () => {
     const { data, ui } = fixture()
     const id = 'notice'
     data.roles.save({ id: 'lengthy', name: '长角色', description: '', persona: '甲'.repeat(1000) }, true)
@@ -26,7 +26,7 @@ describe('对话空闲时切换角色', () => {
     const agent = { session, status: 'idle', inbox: { nextTurn: [], nextStep: [] } }
     let handler!: (request: Request) => Promise<Response>
     let event!: (session: object, event: { type: string }) => void
-    apply({ qqbot: { rc1: true, content: data, ui, maintenance: new Maintenance(dshHome(), () => {}) },
+    apply({ qqbot: { scopedSections: true, content: data, ui, maintenance: new Maintenance(dshHome(), () => {}) },
       agents: { get: (key: string) => key === id ? agent : undefined },
       agentPresets: { presetForSession: () => 'qqbot' },
       effect: (fn: () => unknown) => fn(), on: (_: string, callback: typeof event) => { event = callback },

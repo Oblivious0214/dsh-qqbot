@@ -148,7 +148,7 @@ function useLibraryEditor(target: EditorTarget, ui: UiState, voice: VoiceState, 
     const formProps = { view, ui, voice, memeGuide, dynamicsContext, busy: busy || uiBusy, saveStatus: dirty ? '有未保存的修改' : '', onBusy: setUiBusy, onDirty: setDirty, run,
       removeError: actionError?.removing === true ? actionError.message : undefined,
       clearError: () => { setActionError(undefined) } }
-    if (tab === 'data') return <DataSettings maintenance={maintenance} onBusy={setUiBusy} onImport={() => { setImportNotice(''); setImportOpen(true) }} />
+    if (tab === 'data') return <DataSettings readLibrary={() => request()} maintenance={maintenance} onBusy={setUiBusy} onImport={() => { setImportNotice(''); setImportOpen(true) }} />
     if (tab === 'update') return <UpdateSettings />
     if (tab === 'phone') return <PhoneSettings onBusy={setUiBusy} onDirty={setDirty} guide={phoneGuide} />
     if (tab === 'toy' || tab === 'reply') return <div className="ql-main">{extensions && <UiExtensionFields extensions={extensions} page={tab} onBusy={setUiBusy} onDirty={setDirty}

@@ -6,13 +6,17 @@ import { SECTION_NAME, SECTION_ORDER } from './order.ts'
 import type { PromptPart } from './prompt.ts'
 import type { QqbotRegistryStore } from './registry.ts'
 
-// app-boot 的公开清单与 getDshRuntimeVersion() 同源。只在目标宿主启用，
-// 无法确定版本的环境继续使用旧 complete 接口，也不显示 RC1 提醒。
-export function isRc1Host(): boolean {
+// app-boot 的公开清单与 getDshRuntimeVersion() 同源。
+export function hostVersion(): string | undefined {
   try {
     const require = createRequire(import.meta.url)
-    return require('@deepseek-ai/dsh-app-boot/package.json').version === '0.3.0-rc.1'
-  } catch { return false }
+    return require('@deepseek-ai/dsh-app-boot/package.json').version
+  } catch { return undefined }
+}
+
+// 仅在核对过分段准入和撤销协议的宿主启用。未知环境沿用 complete，不显示旧对话提醒。
+export function supportsScopedSections(version: string | undefined): boolean {
+  return version === '0.3.0-rc.1' || version === '0.3.0-rc.5'
 }
 
 const LABELS: Record<string, string> = {

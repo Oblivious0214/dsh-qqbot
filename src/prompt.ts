@@ -18,8 +18,8 @@ import * as roleCommand from './role-command.ts'
 import * as roleDynamics from './role-dynamics/agent.ts'
 import * as memeAgent from './meme-agent.ts'
 import * as imageAgent from './image-generation/tool.ts'
-import { hasTool } from './tool-compat.ts'
-import { installScopedSections } from './prompt-sections.ts'
+import { hasTool, isolateComputerUse } from './tool-compat.ts'
+import { hostVersion, installScopedSections } from './prompt-sections.ts'
 import { renderRuntime, runtimeFor, trackRuntime } from './runtime-context.ts'
 export { renderRuntime } from './runtime-context.ts'
 
@@ -103,6 +103,7 @@ export function assembleParts(
 
 export function apply(ctx: Context): void {
   const { content, store } = ctx.qqbot
+  if (hostVersion() === '0.3.0-rc.5') ctx.inject(['tools'], isolateComputerUse)
 
   const assemble = (context: AssembleContext) => {
     ctx.qqbot.maintenance.assertAvailable()
@@ -112,7 +113,7 @@ export function apply(ctx: Context): void {
     if (context.agent) ctx.qqbot.lastPrompt.set(context.agent, parts.map(part => part.text).join(PART_SEPARATOR))
     return parts
   }
-  if (ctx.qqbot.rc1) installScopedSections(ctx, store, assemble)
+  if (ctx.qqbot.scopedSections) installScopedSections(ctx, store, assemble)
   else ctx.systemPrompt.section({
     name: SECTION_NAME.PROMPT, order: PROMPT_ORDER, complete: true, interpolate: false,
     text: context => assemble(context).map(part => part.text).join(PART_SEPARATOR),

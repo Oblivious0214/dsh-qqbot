@@ -4,18 +4,17 @@
 
 ## 开发位置与依赖
 
-本机源码在 `E:/ServeU/AIChat/qqbot/`，在此执行全部 pnpm 命令。0.61.0-rc.3 沿用 rc.2 的兼容声明。0.2.2-rc.5 和 0.3.0-rc.1 的 Native 与 PTC 共用一份候选 TGZ。engines.dsh 与两个 DSH peer 显式接受 0.2.2 预发布版本和指定 RC1。RC1 需 Node 24.22.3 或符合官方要求的更新版本。使用 Node.js 24 和 pnpm 10。本机开发宿主环境已准备好，位于 `.dev/dsh/`，package.json 与 lockfile 的 `link:./.dev/dsh/...` 指向这里，不需要重装 profile 或启动宿主。
+在插件仓库根目录执行 pnpm 命令。0.62.0-rc.2 的 engines.dsh 与两个 DSH peer 在原兼容范围上增加 0.3.0-rc.5。0.3.0 系列只列 rc.1 和 rc.5，宿主要求 Node `^24.22.3 || >=26.13.1`。项目构建使用 Node.js 24 和 pnpm 10。开发宿主环境位于 `.dev/dsh/`，package.json 与 lockfile 的 `link:./.dev/dsh/...` 指向这里，不需要重装 profile 或启动宿主。
 
-系统段顺序集中在 `src/order.ts`，两版共用 `assembleParts`。RC1 通过 `src/prompt-sections.ts` 过滤当前预设的组装结果并明确撤销旧段。旧宿主保留完整的 `qqbot:prompt`。`src/runtime-context.ts` 只在消息实际进入模型历史后确认增量，用 `deriveMessages()` 核对可见性。查看器展示当前完整正文和上次冻结状态，不据此计算服务端缓存命中。验证口径及压缩时序见[本次开发记录](提示词增量与旧会话提醒-20261214.md)。
+系统段顺序集中在 `src/order.ts`，各版共用 `assembleParts`。0.3.0-rc.1 和 0.3.0-rc.5 通过 `src/prompt-sections.ts` 过滤当前预设的组装结果并明确撤销旧段。旧宿主保留完整的 `qqbot:prompt`。新增兼容版本时，同时核对清单、`supportsScopedSections` 和实际宿主的撤销行为。`src/runtime-context.ts` 只在消息实际进入模型历史后确认增量，用 `deriveMessages()` 核对可见性。查看器展示当前完整正文和上次冻结状态，不据此计算服务端缓存命中。验证口径及压缩时序见[开发记录](提示词增量与旧会话提醒-20261214.md)。
 
 ```powershell
-cd E:\ServeU\AIChat\qqbot
 pnpm run typecheck
 pnpm test
 pnpm run build
 ```
 
-跨宿主检查请另外建立独立目录，按目标版本精确安装 @deepseek-ai/dsh、对应 React 和类型，复制 src 与三份 tsconfig 后分别检查后端与前端。用独立 DSH_HOME、profile、回环随机端口和模拟服务安装构建出的同一份 TGZ。验证时不要复用桌面 profile。详见[候选版说明](release-0.61.0-rc.3.md)。
+跨宿主检查请另外建立独立目录，按目标版本精确安装 @deepseek-ai/dsh、对应 React 和类型，复制 src 与三份 tsconfig 后分别检查后端与前端。用独立 DSH_HOME、profile、回环随机端口和模拟服务安装构建出的同一份 TGZ。验证时不要复用桌面 profile。详见[候选版说明](release-0.62.0-rc.2.md)。
 
 清理旧 lib 前先确认绝对路径并备份，安装包统一放 `output/`。目录整理时保留的原包为 `output/dsh-qqbot-0.43.1.tgz`。桌面安装来源以目标 profile 的清单为准，构建不会自动安装。新包使用新版本号，不覆盖旧原包。
 
@@ -25,7 +24,6 @@ pnpm run build
 
 宿主运行时与插件共用 cordis、compaction-basic 和 llm，它们是 peer 依赖，不打入插件。本机 .dev 目录不提交进插件仓库；两份小型 rc.5 测试夹具随 tests 维护。
 
-目录精简、已知测试限制及安装来源调整见 [清理记录](cleanup-20261117.md)。
 
 ## 角色表情范围（0.41.0）
 

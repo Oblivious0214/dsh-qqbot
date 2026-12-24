@@ -2,12 +2,9 @@
 
 修改前先读本文件、`README.md` 和 `docs/development.md`，按用户当前需求确定修改范围。用中文向用户说明结果。
 
-## 本机项目入口
+## 工程入口
 
-- 当前目录 `E:/ServeU/AIChat/qqbot/` 是唯一 QQ Bot 源码仓库，源码在 `src/`，设备代码在 `src/toy/`，构建命令在本目录执行。
-- `adapters/` 保留共享本插件设备协议的适配实现；其他旧项目已清理。AstrBot／NapCat 独立实例保留在上级 `../astrbot-napcat/`，不自动启动或修改账号资料。
-- 宿主开发依赖保存在 `.dev/dsh/`，默认只读；测试需要的 rc.5 快照在 `tests/fixtures/host-rc5/`。不再建立指向旧工作区的兼容联接。
-- 交付包放 `output/`；临时材料和验证备份放 `codex-temp/`。工作结论放 `docs/<主题-日期>.md`，不要重建根目录 projects、work、reference 等多项目分类。
+在仓库根目录构建。源码位于 src/，设备部分位于 src/toy/。宿主开发依赖放在 .dev/dsh/，测试快照位于 tests/fixtures/host-rc5/。请勿提交运行资料、个人配置、凭据或备份。
 
 ## 分清源码与运行资料
 

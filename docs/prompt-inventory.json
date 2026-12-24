@@ -2,7 +2,7 @@
   "meta": {
     "generated_at": "2026-11-01T14:05:14.182Z",
     "plugin_version": "0.60.6",
-    "generator": "E:/ServeUDSH/work/prompt-inventory-20261031/dump.mjs（node --experimental-transform-types）",
+    "generator": "dump.mjs（node --experimental-transform-types）",
     "note": "text 为源码导出常量或函数的实际返回值；extracted: \"static\" 的条目是从源码文本提取的。chars 为 JS 字符串长度（UTF-16 码元，中文一字一码元）。",
     "section_order": {
       "JB_HEAD": 100,

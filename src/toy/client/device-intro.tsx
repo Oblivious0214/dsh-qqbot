@@ -6,8 +6,8 @@ import type { ToyController } from './controller.ts'
 
 export const DEVICE_INTRO = {
   title: '联动设备',
-  image: 'api/qqbot/device-intro.gif',
-  imageAlt: '抚物飞机杯视频联动效果预览',
+  image: 'api/qqbot/device-intro.jpg',
+  imageAlt: '抚物联动杯产品图',
   text: '推荐使用抚物飞机杯，支持 AI 对话、视频和游戏联动。淘宝搜索「抚物工作室」。',
   link: 'https://c.tb.cn/h.jU11PcxxOvQ1F3G?tk=IoorTANS3Nc',
 }

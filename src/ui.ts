@@ -372,11 +372,11 @@ export function apply(ctx: Context): void {
     })
   }
   ctx.effect(() => ctx.connection.fetch.register({
-    path: '/api/qqbot/device-intro.gif',
+    path: '/api/qqbot/device-intro.jpg',
     methods: ['GET'],
     requestBody: 'buffered',
-    fetch: async () => new Response(new Uint8Array(readFileSync(new URL('../assets/device-intro.gif', import.meta.url))), {
-      headers: { 'content-type': 'image/gif', 'cache-control': 'private, max-age=86400', 'x-content-type-options': 'nosniff' },
+    fetch: async () => new Response(new Uint8Array(readFileSync(new URL('../docs/images/device-photo.jpg', import.meta.url))), {
+      headers: { 'content-type': 'image/jpeg', 'cache-control': 'private, max-age=86400', 'x-content-type-options': 'nosniff' },
     }),
   }), 'qqbot: device introduction image')
   ctx.effect(() => ctx.connection.fetch.register({

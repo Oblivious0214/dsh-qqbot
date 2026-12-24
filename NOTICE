@@ -95,7 +95,8 @@ parseTimedStream 的流式读取改写自 dsh-serveu 的 src/live-stream.js（pa
 ------------------------------------------------------------
 DeepSeek Harness（@deepseek-ai/dsh-compaction-basic）
 https://github.com/deepseek-ai/deepseek-harness
-MIT License，版权声明见原仓库 LICENSE
+Copyright (c) 2026 DeepSeek
+MIT License，许可条款见本包 LICENSE
 
 来源文件：
 - packages/compaction/compaction-basic/src/summarizer.ts 的 summarizeWithLlm()、finishError()、summaryText()：
